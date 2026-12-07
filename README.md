@@ -40,10 +40,13 @@ IR line 3 on stderr, and exits with code 1. To report Qt C++ file and line
 numbers, generate the IR with `-SourceLocations`. See the
 [frontend example](docs/clang-frontend.md#explain-a-verdict).
 
-## Juliet CWE-416 benchmark
+## Juliet use-after-free benchmark (CWE-416)
 
-Qt Safe Coder matched all **459** Juliet 1.3 CWE-416 case pairs, with
-`PASS` on each `good` entry and `FAIL` on each `bad` entry.
+The CWE-416 cases in Juliet 1.3 C/C++ test for use-after-free (UAF), which
+occurs when code accesses memory after it has been freed. Each case
+pairs a safe control (`good`) with a version containing the defect
+(`bad`). Qt Safe Coder returned `PASS` for every safe control and
+`FAIL` for every defective version across all **459 case pairs**.
 
 | Tool | UAF detections | False positives | Precision | Recall |
 | --- | ---: | ---: | ---: | ---: |
