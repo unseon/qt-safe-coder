@@ -100,10 +100,12 @@ def support_state(clang, support, ast, source, contents):
     )
 
 
-def translation_unit(clang, source, support, namespace_name, prefix):
+def translation_unit(clang, source, support, namespace_name, prefix, *, storage_origin=False):
     contents = source.read_bytes()
     c_mode = source.suffix == ".c"
-    ast = read_ast(clang, source, support, c_mode=c_mode)
+    # The suite defines ALLOCA as alloca without declaring it in strict C mode.
+    headers = ("alloca.h",) if c_mode and storage_origin else ()
+    ast = read_ast(clang, source, support, c_mode=c_mode, implicit_headers=headers)
     local_declarations = [n for n in inner(ast) if in_source(n, source, contents)]
     if c_mode:
         source_nodes = local_declarations
@@ -161,13 +163,14 @@ def lower(args):
             class_prefix = [f"{namespace_name}_{suffix}" for suffix in ("bad", "goodB2G")]
             class_group = class_members in (class_prefix, [*class_prefix, f"{namespace_name}_goodG2B"])
             require(normal_group or class_group, "expected a matching group of Juliet translation units")
-    units = [translation_unit(args.clang, file, support, namespace_name, str(i) if paired else None)
+    units = [translation_unit(args.clang, file, support, namespace_name, str(i) if paired else None,
+                              storage_origin=args.storage_origin)
              for i, file in enumerate(sources)]
     entry_name = f"{namespace_name}_{args.entry}" if c_mode else args.entry
     entry = [fn["id"] for fn in units[0][0].values() if fn.get("name") == entry_name]
     require(len(entry) == 1, "the requested entry point is missing or ambiguous")
     return lower_program(units, entry[0], track_allocation_family=args.allocation_family,
-                         track_pointer_offsets=args.pointer_offsets)
+                         track_pointer_offsets=args.pointer_offsets, track_storage_origin=args.storage_origin)
 
 
 def main():
@@ -180,6 +183,7 @@ def main():
     parser.add_argument("--allocation-family", action="store_true",
                         help="preserve allocation and release families in IR")
     parser.add_argument("--pointer-offsets", action="store_true", help="preserve pointer offsets in IR")
+    parser.add_argument("--storage-origin", action="store_true", help="preserve non-heap storage origins in IR")
     args = parser.parse_args()
     try:
         print(lower(args))

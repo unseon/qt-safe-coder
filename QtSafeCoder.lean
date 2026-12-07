@@ -337,6 +337,7 @@ inductive AllocationFamily where
   | malloc
   | scalarNew
   | arrayNew
+  | nonHeap
   deriving DecidableEq, Repr
 
 inductive AllocationUnknown where
@@ -351,14 +352,16 @@ inductive AllocationUnknown where
 inductive AllocationError where
   | mismatch
   | interiorRelease
+  | nonHeapRelease
   | doubleFree
   | invalidBaseDelete
   | unknown (reason : AllocationUnknown)
   deriving DecidableEq, Repr
 
-def AllocationError.verdict (checkOffset : Bool := false) : AllocationError → Verdict
-  | .mismatch => if checkOffset then .unknown else .fail
+def AllocationError.verdict (checkOffset : Bool := false) (checkNonHeap : Bool := false) : AllocationError → Verdict
+  | .mismatch => if checkOffset || checkNonHeap then .unknown else .fail
   | .interiorRelease => if checkOffset then .fail else .unknown
+  | .nonHeapRelease => if checkNonHeap then .fail else .unknown
   | .doubleFree | .invalidBaseDelete | .unknown _ => .unknown
 
 inductive AllocationInstr where
@@ -398,7 +401,8 @@ def allocationStep (s : AllocationState) : AllocationInstr → Except Allocation
     let some obj := s.lifetime.env ptr | .error (.unknown .unboundRelease)
     if !s.lifetime.live obj then throw (s.finding .doubleFree)
     let some family := s.families obj | .error (.unknown .unknownFamily)
-    if s.offsets ptr ≠ 0 then .error (s.finding .interiorRelease)
+    if family = .nonHeap then .error (s.finding .nonHeapRelease)
+    else if s.offsets ptr ≠ 0 then .error (s.finding .interiorRelease)
     else if family = required then .ok { s with lifetime := destroy s.lifetime obj }
     else .error (s.finding .mismatch)
   | .base instr =>
@@ -418,18 +422,18 @@ def allocationStep (s : AllocationState) : AllocationInstr → Except Allocation
   | .overapproximate => .ok { s with overapproximated := true }
 
 def checkAllocationFrom (s : AllocationState) (path : List AllocationInstr)
-    (checkOffset : Bool := false) : Verdict :=
+    (checkOffset : Bool := false) (checkNonHeap : Bool := false) : Verdict :=
   match path with
   | [] => .pass
   | instr :: rest =>
     match allocationStep s instr with
-    | .ok next => checkAllocationFrom next rest checkOffset
-    | .error error => error.verdict checkOffset
+    | .ok next => checkAllocationFrom next rest checkOffset checkNonHeap
+    | .error error => error.verdict checkOffset checkNonHeap
 
 /-- A release of a live object through an incompatible API after a successful prefix. -/
 inductive ReachesAllocationMismatch : AllocationState → List AllocationInstr → Prop where
   | here : s.lifetime.env ptr = some obj → s.lifetime.live obj = true →
-      s.families obj = some family → s.offsets ptr = 0 → family ≠ required →
+      s.families obj = some family → family ≠ .nonHeap → s.offsets ptr = 0 → family ≠ required →
       s.overapproximated = false →
       ReachesAllocationMismatch s (.release ptr required :: rest)
   | later : allocationStep s instr = .ok next → ReachesAllocationMismatch next rest →
@@ -438,9 +442,9 @@ inductive ReachesAllocationMismatch : AllocationState → List AllocationInstr �
 theorem checkAllocationFrom_rejects (fault : ReachesAllocationMismatch s path) :
     checkAllocationFrom s path = .fail := by
   induction fault with
-  | here bound live family offset mismatch precise =>
+  | here bound live family heap offset mismatch precise =>
     simp [checkAllocationFrom, allocationStep, AllocationError.verdict, AllocationState.finding,
-      bound, live, family, offset, mismatch, precise]
+      bound, live, family, heap, offset, mismatch, precise]
   | later step _ ih => simpa [checkAllocationFrom, step] using ih
 
 inductive ReachesInteriorRelease : AllocationState → List AllocationInstr → Prop where
@@ -455,16 +459,50 @@ theorem checkInteriorRelease_rejects (fault : ReachesInteriorRelease s path) :
   induction fault with
   | here bound live family offset =>
     rename_i obj allocation state ptr required rest
-    cases precision : state.overapproximated <;>
+    by_cases heap : allocation = .nonHeap <;> cases precision : state.overapproximated <;>
       simp [checkAllocationFrom, allocationStep, AllocationError.verdict, AllocationState.finding,
-        bound, live, family, offset, precision]
+        bound, live, family, heap, offset, precision]
   | later step _ ih => simpa [checkAllocationFrom, step] using ih
 
-def checkAllocationPaths (paths : List (List AllocationInstr)) (checkOffset : Bool := false) : Verdict :=
-  let results := paths.map fun path => checkAllocationFrom {} path checkOffset
+/-- Release of storage known to have a non-heap origin after a successful prefix. -/
+inductive ReachesNonHeapRelease : AllocationState → List AllocationInstr → Prop where
+  | here : s.lifetime.env ptr = some obj → s.lifetime.live obj = true →
+      s.families obj = some .nonHeap →
+      ReachesNonHeapRelease s (.release ptr required :: rest)
+  | later : allocationStep s instr = .ok next → ReachesNonHeapRelease next rest →
+      ReachesNonHeapRelease s (instr :: rest)
+
+theorem checkNonHeapRelease_sound (accepted : checkAllocationFrom s path false true = .pass) :
+    ¬ ReachesNonHeapRelease s path := by
+  intro fault
+  induction fault with
+  | here bound live family =>
+    rename_i obj state ptr required rest
+    cases precision : state.overapproximated <;>
+      simp [checkAllocationFrom, allocationStep, AllocationError.verdict, AllocationState.finding,
+        bound, live, family, precision] at accepted
+  | later step _ ih => exact ih (by simpa [checkAllocationFrom, step] using accepted)
+
+def checkAllocationPaths (paths : List (List AllocationInstr)) (checkOffset : Bool := false) (checkNonHeap : Bool := false) : Verdict :=
+  let results := paths.map fun path => checkAllocationFrom {} path checkOffset checkNonHeap
   if results.contains .fail then .fail
   else if !results.isEmpty && results.all (· == .pass) then .pass
   else .unknown
+
+theorem checkNonHeapReleasePaths_sound (accepted : checkAllocationPaths paths false true = .pass)
+    (member : path ∈ paths) : ¬ ReachesNonHeapRelease {} path := by
+  unfold checkAllocationPaths at accepted
+  dsimp only at accepted
+  split at accepted
+  · contradiction
+  · split at accepted
+    · rename_i allPassed
+      have passed := (Bool.and_eq_true_iff.mp allPassed).2
+      have tested := (List.all_eq_true.mp passed) _ (List.mem_map.mpr ⟨path, member, rfl⟩)
+      have verdict : checkAllocationFrom {} path false true = .pass := by
+        cases h : checkAllocationFrom {} path false true <;> simp_all
+      exact checkNonHeapRelease_sound verdict
+    · contradiction
 
 inductive CallEffect where
   | preservesLiveness

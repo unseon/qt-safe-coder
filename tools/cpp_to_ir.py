@@ -153,6 +153,10 @@ class Lower:
         self.malloc_objects = set()
         self.track_allocation_family = False
         self.track_pointer_offsets = False
+        self.track_storage_origin = False
+        self.scalar_storage = set()
+        self.static_storage = set()
+        self.non_heap_objects = set()
         self.pointer_positions = {}
         self.environment_lookup = None
         self.expired_environment_storage = set()
@@ -224,7 +228,18 @@ class Lower:
     def resolve_pointer(self, expr, pointers, indices):
         if is_null_pointer(expr):
             return None, 0, False
-        expr = strip_implicit(unwrap_temporary(expr, {"ExprWithCleanups"}))
+        expr = unwrap_temporary(expr, {"ExprWithCleanups"})
+        if self.track_storage_origin and expr.get("castKind") == "ArrayToPointerDecay":
+            require(len(inner(expr)) == 1, "unsupported array decay")
+            expr, = inner(expr)
+        expr = strip_implicit(expr)
+        if (self.track_storage_origin and kind(expr) == "UnaryOperator"
+                and expr.get("opcode") == "&" and len(inner(expr)) == 1):
+            source = declaration_id(inner(expr)[0])
+            name, extent, array = pointers.get(source, (None, 0, False))
+            require(name and not array and source in self.scalar_storage,
+                    "expected the address of a modeled scalar object")
+            return name, extent, False
         if self.track_pointer_offsets and kind(expr) == "BinaryOperator" and expr.get("opcode") in ("+", "-"):
             operator = expr["opcode"]
             left, right = binary(expr, operator)
@@ -1080,6 +1095,9 @@ class Lower:
 
     def array_position(self, expr, pointers, indices):
         base, subscript = inner(expr)
+        if self.track_storage_origin and base.get("castKind") == "ArrayToPointerDecay":
+            require(len(inner(base)) == 1, "unsupported array base")
+            base, = inner(base)
         name, extent, is_array = pointers.get(declaration_id(base), (None, 0, False))
         if self.track_pointer_offsets:
             require(is_array, "expected a tracked array")
@@ -1095,7 +1113,13 @@ class Lower:
         if kind(expr) == "MemberExpr":
             require(len(operands) == 1 and expr.get("referencedMemberDecl") in self.record_fields,
                     "expected a resolved field of a trivial record")
-            return self.allocation_name(operands[0], pointers, indices, direct=expr.get("isArrow", False))
+            receiver = operands[0]
+            if self.track_storage_origin and not expr.get("isArrow") and kind(receiver) == "DeclRefExpr":
+                name, _, array = pointers.get(declaration_id(receiver), (None, 0, False))
+                require(name and not array and receiver["type"]["qualType"] + " *"
+                        == self.record_fields[expr["referencedMemberDecl"]], "expected a modeled local record")
+                return name
+            return self.allocation_name(receiver, pointers, indices, direct=expr.get("isArrow", False))
         if (kind(expr) == "UnaryOperator" and expr.get("opcode") == "*" and len(operands) == 1
                 or direct and kind(expr) == "DeclRefExpr"):
             ptr = expr if direct else operands[0]
@@ -1117,8 +1141,14 @@ class Lower:
         if kind(node) == "ImplicitCastExpr" and node.get("castKind") == cast:
             require(len(inner(node)) == 1, "unsupported string pointer conversion")
             node = inner(node)[0]
+        if self.track_storage_origin and node.get("castKind") == "ArrayToPointerDecay":
+            require(node["type"]["qualType"] == pointer_type and len(inner(node)) == 1,
+                    "unexpected array element type")
+            node, = inner(node)
+        else:
+            require(strip_implicit(node).get("type", {}).get("qualType") == pointer_type,
+                    "unexpected string element type")
         ref = strip_implicit(node)
-        require(ref.get("type", {}).get("qualType") == pointer_type, "unexpected string element type")
         name, extent, array = pointers.get(declaration_id(ref), (None, 0, False))
         require(name and array, "expected a bound character array")
         return name, extent
@@ -1181,7 +1211,10 @@ class Lower:
         name = f"object_{self.next_slot}"
         self.next_slot += 1
         pointers[target] = (name, extent, array)
-        if self.track_allocation_family and family is not None:
+        if family == "non-heap":
+            self.non_heap_objects.add(name)
+            self.ir.append(f"alloc-non-heap {name}")
+        elif self.track_allocation_family and family is not None:
             self.ir.append(f"alloc-family {name} {family}")
         else:
             self.ir.append(f"alloc {name}")
@@ -1409,10 +1442,45 @@ class Lower:
                 and len(fields) == 1 and fields[0]["type"]["qualType"] == "char *",
                 "expected copy from a matching single-buffer owner")
 
-    def guarded_libc_allocation(self, stmt, following, pointers):
-        if kind(stmt) != "BinaryOperator" or stmt.get("opcode") != "=":
+    def lower_stack_allocation(self, expr, pointers, target):
+        if kind(expr) != "CStyleCastExpr" or expr.get("castKind") != "BitCast" or len(inner(expr)) != 1:
             return False
-        lhs, cast = binary(stmt, "=")
+        call, = inner(expr)
+        args = inner(call)
+        if kind(call) != "CallExpr" or len(args) != 2:
+            return False
+        callee = args[0]
+        if callee.get("castKind") != "BuiltinFnToFnPtr" or len(inner(callee)) != 1:
+            return False
+        if self.libc.get(declaration_id(inner(callee)[0])) != "__builtin_alloca":
+            return False
+        element = expr["type"]["qualType"].removesuffix(" *")
+        count, size = 1, args[1]
+        if kind(size) == "BinaryOperator" and size.get("opcode") == "*":
+            count_expr, size = binary(size, "*")
+            count = self.constant(count_expr)
+        if element == "char" and kind(size) != "UnaryExprOrTypeTraitExpr":
+            require(count == 1, "expected a direct byte count")
+            count = self.constant(size)
+        else:
+            require(kind(size) == "UnaryExprOrTypeTraitExpr" and size.get("name") == "sizeof"
+                    and size.get("argType", {}).get("qualType") == element,
+                    "expected stack allocation size to match pointer element type")
+        self.allocate(pointers, target, count, True, "non-heap")
+        return True
+
+    def guarded_libc_allocation(self, stmt, following, pointers):
+        if kind(stmt) == "BinaryOperator" and stmt.get("opcode") == "=":
+            lhs, cast = binary(stmt, "=")
+            target = declaration_id(lhs) if kind(lhs) == "DeclRefExpr" else None
+        elif self.track_storage_origin and kind(stmt) == "DeclStmt" and len(inner(stmt)) == 1:
+            lhs, = inner(stmt)
+            if kind(lhs) != "VarDecl" or lhs.get("storageClass") or len(inner(lhs)) != 1:
+                return False
+            cast, = inner(lhs)
+            target = lhs["id"]
+        else:
+            return False
         if kind(cast) != "CStyleCastExpr" or cast.get("castKind") != "BitCast":
             return False
         require(len(inner(cast)) == 1, "expected one cast operand")
@@ -1420,14 +1488,15 @@ class Lower:
         args = inner(call)
         if kind(call) != "CallExpr" or len(args) < 2:
             return False
+        if self.track_storage_origin and args[0].get("castKind") == "BuiltinFnToFnPtr":
+            return False
         family = self.libc.get(declaration_id(args[0]))
         if family != "malloc" and not (
             self.track_allocation_family and family in ("calloc", "realloc")
         ):
             return False
-        target = declaration_id(lhs)
         ptr_type = lhs["type"]["qualType"]
-        require(target in pointers and ptr_type == cast["type"]["qualType"]
+        require((target in pointers or kind(lhs) == "VarDecl") and ptr_type == cast["type"]["qualType"]
                 and (ptr_type in POINTER_TYPES or ptr_type in self.record_fields.values()),
                 "unsupported allocation destination")
         size = None
@@ -1446,7 +1515,10 @@ class Lower:
             else:
                 require(len(args) == 2, "expected a malloc size")
             count = args[-1]
-            if kind(count) == "BinaryOperator" and count.get("opcode") == "*":
+            if self.track_storage_origin and kind(count) == "UnaryExprOrTypeTraitExpr":
+                size = count
+                count = None
+            elif kind(count) == "BinaryOperator" and count.get("opcode") == "*":
                 count, size = binary(count, "*")
         if size is None:
             require(ptr_type == "char *", "expected allocation size with sizeof")
@@ -1459,19 +1531,62 @@ class Lower:
         condition, failure = inner(following)
         checked, null = binary(condition, "==")
         require(declaration_id(checked) == target and is_null_pointer(null)
-                and kind(failure) == "CompoundStmt" and len(inner(failure)) == 1,
-                "expected an immediate malloc null check")
-        self.require_allocation_failure_exit(inner(failure)[0])
-        self.malloc_objects.add(self.allocate(pointers, target, self.constant(count), True, "malloc"))
+                and kind(failure) == "CompoundStmt", "expected an immediate malloc null check")
+        failure_steps = inner(failure)
+        if self.track_storage_origin and len(failure_steps) == 2:
+            diagnostic = inner(failure_steps[0])
+            require(kind(failure_steps[0]) == "CallExpr" and len(diagnostic) == 2
+                    and self.printers.get(declaration_id(diagnostic[0])) == "char *"
+                    and kind(unwrap_temporary(diagnostic[1], {"ImplicitCastExpr"})) == "StringLiteral",
+                    "unsupported allocation failure diagnostic")
+            failure_steps = failure_steps[1:]
+        require(len(failure_steps) == 1, "expected a terminating allocation failure block")
+        self.require_allocation_failure_exit(failure_steps[0])
+        self.malloc_objects.add(self.allocate(pointers, target, self.constant(count) if count is not None else 1, True, "malloc"))
         return True
 
     def require_allocation_failure_exit(self, exit_call):
         exit_args = inner(exit_call)
+        if (self.track_storage_origin and kind(exit_call) == "CallExpr" and len(exit_args) == 2
+                and self.libc.get(declaration_id(exit_args[0])) == "exit"
+                and kind(strip_implicit(exit_args[1])) == "IntegerLiteral"):
+            return
         require(kind(exit_call) == "CallExpr" and len(exit_args) == 2
                 and self.libc.get(declaration_id(exit_args[0])) == "exit"
                 and kind(exit_args[1]) == "UnaryOperator" and exit_args[1].get("opcode") == "-"
                 and len(inner(exit_args[1])) == 1 and literal(inner(exit_args[1])[0]) == 1,
                 "expected malloc failure to terminate with exit(-1)")
+
+    def lower_new(self, expr, pointers, target):
+        require(kind(expr) == "CXXNewExpr", "unsupported allocation")
+        placement = bool(expr.get("isPlacement"))
+        if placement:
+            require(self.track_storage_origin and
+                    self.libc.get(expr.get("operatorNewDecl", {}).get("id")) == "identity-placement-new",
+                    "unsupported placement allocator")
+        ptr_type = expr["type"]["qualType"]
+        require(ptr_type in POINTER_TYPES or ptr_type in self.record_fields.values(),
+                "unsupported allocation type")
+        array = expr.get("isArray", False)
+        record = ptr_type in self.record_fields.values()
+        operands = inner(expr)
+        require(len(operands) == int(array) + int(record) + int(placement),
+                "unsupported allocation initializer")
+        if record:
+            ctor = operands[int(array)]
+            require(kind(ctor) == "CXXConstructExpr" and not inner(ctor)
+                    and ctor.get("ctorType", {}).get("qualType") == "void () noexcept",
+                    "expected trivial default construction")
+        if placement:
+            storage = operands[-1]
+            require(not array and storage.get("castKind") == "BitCast" and len(inner(storage)) == 1,
+                    "expected scalar placement in a tracked buffer")
+            name, _, is_array = self.pointer_value(inner(storage)[0], pointers)
+            require(is_array and name in self.non_heap_objects, "placement storage origin is unmodeled")
+            pointers[target] = name, 1, False
+            return
+        extent = literal(operands[0]) if array else 1
+        self.allocate(pointers, target, extent, array, "new-array" if array else "new")
 
     def statement(self, node, pointers, counters, indices=None):
         if kind(node) == "ExprWithCleanups" and len(inner(node)) == 1:
@@ -1528,11 +1643,36 @@ class Lower:
         elif node_kind == "DeclStmt":
             require(children, "empty declaration statement")
             for decl in children:
-                require(kind(decl) == "VarDecl" and len(inner(decl)) <= 1 and not decl.get("storageClass"),
-                        "unsupported local declaration")
+                require(kind(decl) == "VarDecl" and len(inner(decl)) <= 1, "unsupported local declaration")
                 decl_type = decl["type"]["qualType"]
+                primitive = r"int|long|int64_t|char|wchar_t"
+                element, bracket, extent = decl_type.partition("[")
+                record = element + " *" in self.record_fields.values()
+                if decl.get("storageClass"):
+                    require(self.track_storage_origin and decl.get("storageClass") == "static"
+                            and (record or re.fullmatch(rf"(?:{primitive})(?:\[\d+\])?", decl_type))
+                            and decl["id"] not in self.static_storage, "unsupported static local declaration")
+                    self.static_storage.add(decl["id"])
                 initializer = inner(decl)[0] if inner(decl) else None
-                if self.track_pointer_offsets and decl_type == "struct sockaddr_in":
+                if self.track_storage_origin and record and (not bracket or re.fullmatch(r"\d+\]", extent)):
+                    require(initializer is None or (
+                        kind(initializer) == "CXXConstructExpr" and not inner(initializer)
+                        and initializer.get("ctorType", {}).get("qualType") == "void () noexcept"),
+                        "expected trivial record initialization")
+                    if not bracket:
+                        self.scalar_storage.add(decl["id"])
+                    self.allocate(pointers, decl["id"], int(extent[:-1]) if bracket else 1,
+                                  bool(bracket), "non-heap")
+                elif self.track_storage_origin and (storage := re.fullmatch(
+                        rf"(?:{primitive})\[(\d+)\]", decl_type)) and initializer is None:
+                    self.allocate(pointers, decl["id"], int(storage[1]), True, "non-heap")
+                elif self.track_storage_origin and re.fullmatch(primitive, decl_type):
+                    self.scalar_storage.add(decl["id"])
+                    self.allocate(pointers, decl["id"], 1, False, "non-heap")
+                    counters.add(decl["id"])
+                    if initializer is not None:
+                        self.set_offset_integer(decl["id"], initializer, pointers, indices)
+                elif self.track_pointer_offsets and decl_type == "struct sockaddr_in":
                     require(initializer is None or (
                         kind(initializer) == "CXXConstructExpr" and not inner(initializer)
                         and initializer.get("ctorType", {}).get("qualType") == "void () noexcept"),
@@ -1547,7 +1687,16 @@ class Lower:
                     elif is_null_pointer(initializer):
                         pointers[decl["id"]] = (None, 0, False)
                     else:
-                        expr = strip_implicit(unwrap_temporary(initializer, {"ExprWithCleanups"}))
+                        expr = unwrap_temporary(initializer, {"ExprWithCleanups"})
+                        if self.track_storage_origin and self.lower_stack_allocation(expr, pointers, decl["id"]):
+                            continue
+                        if self.track_storage_origin and kind(expr) == "CXXNewExpr":
+                            self.lower_new(expr, pointers, decl["id"])
+                            continue
+                        if self.track_storage_origin and expr.get("castKind") == "ArrayToPointerDecay":
+                            pointers[decl["id"]] = self.pointer_value(expr, pointers)
+                            continue
+                        expr = strip_implicit(expr)
                         if kind(expr) == "UnaryOperator" and expr.get("opcode") == "*" and len(inner(expr)) == 1:
                             address_id = declaration_id(inner(expr)[0])
                             if address_id in self.local_slot_addresses:
@@ -1644,7 +1793,8 @@ class Lower:
                 target = self.global_aliases.get(target, target)
                 if target in self.integers or (self.track_pointer_offsets and
                                                (target in counters or target in self.abstract_lengths)):
-                    require(lhs["type"]["qualType"] in ("int", "size_t"), "assignment to immutable integer")
+                    require(lhs["type"]["qualType"] in ("int", "size_t") or target in self.scalar_storage,
+                            "assignment to immutable integer")
                     call = inner(rhs)
                     if self.track_pointer_offsets:
                         self.set_offset_integer(target, rhs, pointers, indices)
@@ -1668,27 +1818,23 @@ class Lower:
                     pointers[target] = self.open_input_file(inner(rhs)[1:])
                 elif kind(rhs) == "CallExpr":
                     pointers[target] = self.call_pointer_helper(rhs, pointers, lhs["type"]["qualType"])
+                elif self.track_storage_origin and (
+                        kind(rhs) == "UnaryOperator" and rhs.get("opcode") == "&"
+                        or kind(rhs) == "ImplicitCastExpr" and rhs.get("castKind") == "ArrayToPointerDecay"):
+                    pointers[target] = self.pointer_value(rhs, pointers, indices)
+                elif self.track_storage_origin and self.lower_stack_allocation(rhs, pointers, target):
+                    return
                 elif kind(rhs) == "ImplicitCastExpr" and rhs.get("castKind") == "LValueToRValue":
                     pointers[target] = self.pointer_value(rhs, pointers)
                 else:
-                    require(kind(rhs) == "CXXNewExpr" and not rhs.get("isPlacement"), "unsupported allocation")
-                    ptr_type = rhs["type"]["qualType"]
-                    require(ptr_type in POINTER_TYPES or ptr_type in self.record_fields.values(),
-                            "unsupported allocation type")
-                    array = rhs.get("isArray", False)
-                    record = ptr_type in self.record_fields.values()
-                    require(len(inner(rhs)) == int(array) + int(record), "unsupported allocation initializer")
-                    if record:
-                        ctor = inner(rhs)[-1]
-                        require(kind(ctor) == "CXXConstructExpr" and not inner(ctor)
-                                and ctor.get("ctorType", {}).get("qualType") == "void () noexcept",
-                                "expected trivial default construction")
-                    extent = literal(inner(rhs)[0]) if array else 1
-                    self.allocate(pointers, target, extent, array, "new-array" if array else "new")
+                    self.lower_new(rhs, pointers, target)
             else:
                 if self.track_pointer_offsets and self.restore_failed_line(lhs, rhs, pointers, indices):
                     return
-                if self.track_pointer_offsets and kind(lhs) == "MemberExpr" and not lhs["type"]["qualType"].endswith(" *"):
+                if (self.track_pointer_offsets and kind(lhs) == "MemberExpr"
+                        and not lhs["type"]["qualType"].endswith(" *")
+                        and not (self.track_storage_origin
+                                 and lhs.get("referencedMemberDecl") in self.record_fields)):
                     fields, field = self.socket_address_field(lhs)
                     fields[field] = self.scalar_value(rhs, pointers, indices)
                     return
@@ -1983,12 +2129,13 @@ class Lower:
             require(node_kind == "NullStmt", f"unsupported statement: {node_kind}")
 
 
-def read_ast(clang, source, include_dir, *, c_mode=False):
+def read_ast(clang, source, include_dir, *, c_mode=False, implicit_headers=()):
     language_flags = ["-x", "c", "-std=c17"] if c_mode else [
         "--driver-mode=g++", "-x", "c++", "-std=c++17",
     ]
     result = subprocess.run(
-        [clang, *language_flags, "-I", str(include_dir), "-fsyntax-only",
+        [clang, *language_flags, *[arg for header in implicit_headers for arg in ("-include", header)],
+         "-I", str(include_dir), "-fsyntax-only",
          "-Xclang", "-ast-dump=json", str(source)], check=True, stdout=subprocess.PIPE,
     )
     return json.loads(result.stdout)
@@ -2158,6 +2305,24 @@ def prepare_translation_unit(ast, source, source_nodes, local_declarations, pref
     for node in declarations(ast):
         if node.get("name") in libc and any(kind(c) == "CompoundStmt" for c in inner(node)):
             libc.pop(node["name"])
+    stack_builtin = next((n["id"] for n in declarations(ast)
+                          if kind(n) == "FunctionDecl" and n.get("name") == "__builtin_alloca"
+                          and n.get("isImplicit") and any(kind(child) == "BuiltinAttr" for child in inner(n))),
+                         None)
+    if stack_builtin is not None:
+        libc["__builtin_alloca"] = stack_builtin
+    for allocator in declarations(ast):
+        if (kind(allocator) != "FunctionDecl" or allocator.get("name") != "operator new"
+                or allocator.get("type", {}).get("qualType") != "void *(std::size_t, void *) noexcept"):
+            continue
+        parameters = [node for node in inner(allocator) if kind(node) == "ParmVarDecl"]
+        body = [node for node in inner(allocator) if kind(node) == "CompoundStmt"]
+        if len(parameters) == 2 and len(body) == 1 and len(inner(body[0])) == 1:
+            ret, = inner(body[0])
+            if kind(ret) == "ReturnStmt" and len(inner(ret)) == 1:
+                value = unwrap_temporary(inner(ret)[0], {"ImplicitCastExpr", "ParenExpr"})
+                if kind(value) == "DeclRefExpr" and declaration_id(value) == parameters[1]["id"]:
+                    libc["identity-placement-new"] = allocator["id"]
     stdin = next((n["id"] for n in declarations(ast)
                   if kind(n) == "VarDecl" and n.get("name") == n.get("mangledName") == "stdin"
                   and n["type"]["qualType"] == "FILE *" and n.get("storageClass") == "extern"
@@ -2215,7 +2380,8 @@ def prepare_translation_unit(ast, source, source_nodes, local_declarations, pref
     }, owner_records, globals_by_id, pointer_record_fields, classes, methods, record_pointer_aliases, random_predicate
 
 
-def lower_program(units, entry, *, track_allocation_family=False, track_pointer_offsets=False):
+def lower_program(units, entry, *, track_allocation_family=False, track_pointer_offsets=False,
+                  track_storage_origin=False):
     """Lower the selected entry and serialize its modeled paths."""
     (functions, printer_names, integers, predicates, record_fields, fills, libc,
      owner_records, globals_by_id, pointer_record_fields, companion_records, companion_methods, record_pointer_aliases) = (
@@ -2254,8 +2420,9 @@ def lower_program(units, entry, *, track_allocation_family=False, track_pointer_
     while pending:
         choices = pending.pop()
         analysis = Lower(functions, printer_names, dict(integers), predicates, record_fields, fills, libc)
-        analysis.track_allocation_family = track_allocation_family or track_pointer_offsets
-        analysis.track_pointer_offsets = track_pointer_offsets
+        analysis.track_storage_origin = track_storage_origin
+        analysis.track_pointer_offsets = track_pointer_offsets or track_storage_origin
+        analysis.track_allocation_family = track_allocation_family or analysis.track_pointer_offsets
         analysis.owner_records = owner_records
         analysis.record_pointer_aliases = record_pointer_aliases
         analysis.global_pointers = dict(global_pointers)

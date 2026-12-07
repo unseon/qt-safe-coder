@@ -189,3 +189,21 @@ example : checkAllocationPaths
 example : checkAllocationPaths
     [[.alloc "p" .malloc, .offset "q" "p" 1, .release "q" .malloc, .overapproximate]] true =
       .fail := rfl
+
+example : checkAllocationPaths
+    [[.alloc "p" .scalarNew, .release "p" .scalarNew]] false true = .pass := rfl
+
+example : checkAllocationPaths
+    [[.alloc "p" .nonHeap, .base (.alias "q" "p"), .release "q" .malloc]] false true = .fail := rfl
+
+example : checkAllocationPaths
+    [[.alloc "p" .nonHeap, .offset "q" "p" 1, .release "q" .arrayNew]] false true = .fail := rfl
+
+example : checkAllocationPaths
+    [[.alloc "p" .nonHeap, .overapproximate, .release "p" .scalarNew]] false true = .unknown := rfl
+
+example : checkAllocationPaths
+    [[.base (.alloc "p"), .release "p" .malloc]] false true = .unknown := rfl
+
+#print axioms QtSafeCoder.checkNonHeapRelease_sound
+#print axioms QtSafeCoder.checkNonHeapReleasePaths_sound

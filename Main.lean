@@ -47,6 +47,7 @@ def parseAllocationLine (line : String) : Option AllocationInstr :=
   match lineWords code with
   | ["alloc-family", dst, family] =>
     some ((parseAllocationFamily family).map (.alloc dst) |>.getD (.base .unsupported))
+  | ["alloc-non-heap", dst] => some (.alloc dst .nonHeap)
   | ["overapproximate"] => some .overapproximate
   | ["offset", dst, src, delta] =>
     some ((delta.toInt?).map (.offset dst src) |>.getD (.base .unsupported))
@@ -70,6 +71,7 @@ def allocationDiagnostic (s : AllocationState) (checkOffset : Bool) : List (Nat 
     match allocationStep s instr with
     | .ok next => allocationDiagnostic next checkOffset rest
     | .error (.unknown reason) => some (line, describeAllocationUnknown reason)
+    | .error .nonHeapRelease => some (line, "CWE-590 release of non-heap storage")
     | .error .doubleFree => some (line, "CWE-415 double free detected before the requested verdict")
     | .error .invalidBaseDelete => some (line, "FAIL CWE-404 invalid delete through a base pointer with a nonvirtual destructor")
     | .error .interiorRelease =>
@@ -77,7 +79,7 @@ def allocationDiagnostic (s : AllocationState) (checkOffset : Bool) : List (Nat 
     | .error .mismatch =>
       if checkOffset then some (line, "FAIL CWE-762 mismatched allocation and deallocation") else none
 
-def checkAllocationFile (contents : String) (checkOffset : Bool := false) : Verdict × List String := Id.run do
+def checkAllocationFile (contents : String) (checkOffset : Bool := false) (checkNonHeap : Bool := false) : Verdict × List String := Id.run do
   let lines := (contents.splitOn "\n").zipIdx
   let mut paths : List (List (Nat × AllocationInstr)) := []
   let mut path : List (Nat × AllocationInstr) := []
@@ -90,8 +92,8 @@ def checkAllocationFile (contents : String) (checkOffset : Bool := false) : Verd
     else if let some instr := parseAllocationLine line then
       path := (index + 1, instr) :: path
   paths := ((if path.isEmpty then [(start, .blocked (.unknown .emptyPath))] else path.reverse) :: paths).reverse
-  let verdict := checkAllocationPaths (paths.map (List.map Prod.snd)) checkOffset
-  let diagnostics := if verdict = .unknown then
+  let verdict := checkAllocationPaths (paths.map (List.map Prod.snd)) checkOffset checkNonHeap
+  let diagnostics := if verdict = .unknown || (checkNonHeap && verdict = .fail) then
     paths.filterMap fun entries =>
       (allocationDiagnostic {} checkOffset entries).map fun (line, reason) =>
         s!"{reason} (IR line {line})"
@@ -189,13 +191,13 @@ def main (args : List String) : IO UInt32 := do
     | some summaries => report (checkEffectFile (← IO.FS.readFile path) summaries)
     | none => report .unknown
   | [mode, path] => do
-    if mode != "--mismatched-free" && mode != "--interior-free" then
+    if mode != "--mismatched-free" && mode != "--interior-free" && mode != "--non-heap-free" then
       IO.eprintln s!"Unknown analysis mode: {mode}"
       return 64
-    let (verdict, diagnostics) := checkAllocationFile (← IO.FS.readFile path) (mode == "--interior-free")
+    let (verdict, diagnostics) := checkAllocationFile (← IO.FS.readFile path) (mode == "--interior-free") (mode == "--non-heap-free")
     for diagnostic in diagnostics do
       IO.eprintln diagnostic
     report verdict
   | _ =>
-    IO.eprintln "Usage: qt-safe-coder [--explain | --paths | --double-free | --mismatched-free | --interior-free | --effects] <program.ir> [summaries]"
+    IO.eprintln "Usage: qt-safe-coder [--explain | --paths | --double-free | --mismatched-free | --interior-free | --non-heap-free | --effects] <program.ir> [summaries]"
     return 64
