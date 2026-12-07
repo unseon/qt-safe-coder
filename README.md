@@ -41,6 +41,34 @@ free p
 
 The IR tracks object identity and liveness. The integer value `42`, the local `value`, and the return statement are outside this model. Running `lake exe qt-safe-coder examples/safe.ir` prints `PASS` and exits with code `0`. Moving the read after the delete creates the [unsafe example](examples/unsafe.cpp), whose [IR](examples/unsafe.ir) returns `FAIL`.
 
+### What Lean checks and proves
+
+The checker processes the IR in order. Its state maps pointer names to object IDs (`s.env`) and object IDs to liveness flags (`s.live`). Aliasing copies the object ID, so freeing through `p` changes the liveness that a later read through `q` observes.
+
+This is the read case of [`checkStep`](QtSafeCoder.lean):
+
+```lean
+  | .read ptr =>
+    match s.env ptr with
+    | some obj => if s.live obj then .ok s else .error .fail
+    | none => .error .unknown
+```
+
+A live object allows execution to continue. A dead object gives FAIL. A pointer with no binding gives UNKNOWN.
+
+The operational semantics defines faults independently of the checker. Its UAF rule says that reading a bound pointer whose object is dead takes a fault step. `ReachesUAF` means that such a fault can occur after zero or more successful steps. Lean checks this theorem:
+
+```lean
+theorem check_sound (accepted : check program = .pass) : ¬ ReachesUAF initial program := by
+  intro fault
+  have rejected := checkFrom_rejects_uaf fault
+  change check program = .fail at rejected
+  rw [accepted] at rejected
+  cases rejected
+```
+
+The proof follows any semantic execution that reaches a UAF and shows that the checker must return FAIL. Since PASS and FAIL are distinct, PASS rules out every such execution for the given IR. The theorem applies to all programs in the defined IR semantics. The axiom audit in [`Tests.lean`](Tests.lean) reports no dependencies. A guarantee about C++ source also requires a sound translation to IR.
+
 ### Build and test results
 
 | Example | Lifetime operation | Result |
