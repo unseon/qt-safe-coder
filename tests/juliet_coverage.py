@@ -14,7 +14,12 @@ from xml.etree import ElementTree
 
 
 REPO = Path(__file__).resolve().parents[1]
-TEST_DIRS = {"415": "CWE415_Double_Free", "416": "CWE416_Use_After_Free"}
+TEST_DIRS = {
+    "415": "CWE415_Double_Free",
+    "416": "CWE416_Use_After_Free",
+    "762": "CWE762_Mismatched_Memory_Management_Routines",
+}
+CHECKER_MODES = {"415": "--double-free", "416": "--paths", "762": "--mismatched-free"}
 
 
 def read_cases(suite, cwe="416"):
@@ -29,8 +34,10 @@ def evaluate(args, scratch, case, entry):
     files = tuple(file for file in case if not file.endswith(".h"))
     if not files:
         return (";".join(case), "multi-file", entry, "UNSUPPORTED", "no translation unit in the case")
-    source_name = next((file for file in files if re.fullmatch(r".+_8[134]a\.cpp", file)), files[0])
-    class_group = re.fullmatch(r"(.+_8[134])a\.cpp", source_name)
+    variants = "1234" if args.cwe == "762" else "134"
+    class_source = rf"(.+_8[{variants}])a\.cpp"
+    source_name = next((file for file in files if re.fullmatch(class_source, file)), files[0])
+    class_group = re.fullmatch(class_source, source_name)
     form = "multi-file" if len(case) > 1 else (
         "single-C++" if source_name.endswith(".cpp") else "single-C")
     source = args.sources.get(source_name)
@@ -53,28 +60,32 @@ def evaluate(args, scratch, case, entry):
             companions += ["--companion", str(args.sources[name])]
     if source is None:
         return (";".join(case), form, entry, "UNSUPPORTED", "source is absent from the archive")
+    lowering_flags = ["--allocation-family"] if args.cwe == "762" else []
     try:
         translated = subprocess.run(
             [sys.executable, str(REPO / "tools/juliet_to_ir.py"), str(source),
              "--support", str(args.suite / "testcasesupport"), "--entry", entry,
-             "--clang", args.clang, *companions], capture_output=True, text=True, timeout=40,
+             "--clang", args.clang, *lowering_flags, *companions], capture_output=True, text=True, timeout=40,
         )
         detail = translated.stderr.strip().splitlines()
         if translated.returncode == 2 and translated.stdout.strip() == "unsupported":
             status = "COMPILER_ERROR" if "returned non-zero exit status" in translated.stderr else "UNKNOWN"
-            return (";".join(case), form, entry, status, detail[-1] if detail else "")
+            message = detail[-1] if detail else ""
+            if args.cwe == "762" and status == "UNKNOWN":
+                message = f"U100 source could not be lowered: {message}"
+            return (";".join(case), form, entry, status, message)
         if translated.returncode or not translated.stdout.strip():
             return (";".join(case), form, entry, "ERROR", detail[-1] if detail else "empty translation")
         ir = scratch / f"{source_name}.{entry}.ir"
         ir.write_text(translated.stdout)
         result = subprocess.run(
             [str(REPO / ".lake/build/bin/qt-safe-coder"),
-             "--double-free" if args.cwe == "415" else "--paths", str(ir)],
+             CHECKER_MODES[args.cwe], str(ir)],
             capture_output=True, text=True, timeout=15,
         )
         verdict = result.stdout.strip()
         if (verdict, result.returncode) in (("PASS", 0), ("FAIL", 1), ("UNKNOWN", 2)):
-            return (";".join(case), form, entry, verdict, "")
+            return (";".join(case), form, entry, verdict, result.stderr.strip() if verdict == "UNKNOWN" else "")
         return (";".join(case), form, entry, "ERROR", result.stderr.strip())
     except subprocess.TimeoutExpired:
         return (";".join(case), form, entry, "TIMEOUT", "analysis exceeded the time limit")

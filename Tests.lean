@@ -139,3 +139,27 @@ example : checkDoubleFreePaths [[.free "missing"], [.alloc "p", .free "p", .free
 
 #print axioms QtSafeCoder.checkDoubleFree_sound
 #print axioms QtSafeCoder.checkDoubleFreePaths_sound
+
+example : checkAllocationPaths
+    [[.alloc "p" .malloc, .release "p" .malloc,
+      .alloc "p" .scalarNew, .release "p" .scalarNew,
+      .alloc "p" .arrayNew, .release "p" .arrayNew]] = .pass := rfl
+
+example : checkAllocationPaths
+    [[.alloc "p" .arrayNew, .base (.alias "q" "p"), .alloc "p" .scalarNew,
+      .release "q" .scalarNew]] = .fail := rfl
+
+example : checkAllocationPaths
+    [[.base (.alloc "p"), .release "p" .malloc]] = .unknown := rfl
+
+example : checkAllocationPaths
+    [[.alloc "p" .malloc, .release "p" .malloc, .release "p" .scalarNew]] = .unknown := rfl
+
+example : checkAllocationPaths
+    [[.base .unsupported], [.alloc "p" .scalarNew, .release "p" .malloc]] = .fail := rfl
+
+example : checkAllocationPaths
+    [[.alloc "p" .malloc, .release "p" .scalarNew, .base .unsupported]] = .fail := rfl
+
+example : checkAllocationPaths
+    [[.alloc "p" .malloc, .release "p" .malloc, .base .unsupported]] = .unknown := rfl

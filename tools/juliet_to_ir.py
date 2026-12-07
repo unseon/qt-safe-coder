@@ -166,7 +166,7 @@ def lower(args):
     entry_name = f"{namespace_name}_{args.entry}" if c_mode else args.entry
     entry = [fn["id"] for fn in units[0][0].values() if fn.get("name") == entry_name]
     require(len(entry) == 1, "the requested entry point is missing or ambiguous")
-    return lower_program(units, entry[0])
+    return lower_program(units, entry[0], track_allocation_family=args.allocation_family)
 
 
 def main():
@@ -176,6 +176,8 @@ def main():
     parser.add_argument("--support", required=True, type=Path)
     parser.add_argument("--entry", required=True, choices=("good", "bad"))
     parser.add_argument("--clang", default="clang")
+    parser.add_argument("--allocation-family", action="store_true",
+                        help="preserve allocation and release families in IR")
     args = parser.parse_args()
     try:
         print(lower(args))

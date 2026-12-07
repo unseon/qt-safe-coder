@@ -36,6 +36,61 @@ def checkPathFile (contents : String) (checkAll : List Program → Verdict := ch
   let paths := ((contents.replace "\r\n" "\n").splitOn "\n---\n").map parseProgram
   if paths.any List.isEmpty then .unknown else checkAll paths
 
+def parseAllocationFamily : String → Option AllocationFamily
+  | "malloc" => some .malloc
+  | "new" => some .scalarNew
+  | "new-array" => some .arrayNew
+  | _ => none
+
+def parseAllocationLine (line : String) : Option AllocationInstr :=
+  let (code, _) := splitSourceLocation line
+  match lineWords code with
+  | ["alloc-family", dst, family] =>
+    some ((parseAllocationFamily family).map (.alloc dst) |>.getD (.base .unsupported))
+  | ["unsupported", "nonvirtual-base-delete"] => some (.blocked .invalidBaseDelete)
+  | ["release-family", ptr, family] =>
+    some ((parseAllocationFamily family).map (.release ptr) |>.getD (.base .unsupported))
+  | _ => (parseLine line).map AllocationInstr.base
+
+def describeAllocationUnknown : AllocationUnknown → String
+  | .unboundRelease => "U001 release operand has no tracked allocation"
+  | .unknownFamily => "U003 allocation family is unknown"
+  | .unsupportedInstr => "U004 instruction is outside the allocation-family model"
+  | .unresolvedLifetime => "U005 read or alias has no valid lifetime transition"
+  | .emptyPath => "U007 IR path contains no instructions"
+
+def allocationDiagnostic (s : AllocationState) : List (Nat × AllocationInstr) →
+    Option (Nat × String)
+  | [] => none
+  | (line, instr) :: rest =>
+    match allocationStep s instr with
+    | .ok next => allocationDiagnostic next rest
+    | .error (.unknown reason) => some (line, describeAllocationUnknown reason)
+    | .error .doubleFree => some (line, "CWE-415 double free detected before a CWE-762 verdict")
+    | .error .invalidBaseDelete => some (line, "Invalid delete through a base pointer with a nonvirtual destructor")
+    | .error .mismatch => none
+
+def checkAllocationFile (contents : String) : Verdict × List String := Id.run do
+  let lines := (contents.splitOn "\n").zipIdx
+  let mut paths : List (List (Nat × AllocationInstr)) := []
+  let mut path : List (Nat × AllocationInstr) := []
+  let mut start := 1
+  for (line, index) in lines do
+    if line.trim == "---" then
+      paths := (if path.isEmpty then [(start, .blocked (.unknown .emptyPath))] else path.reverse) :: paths
+      path := []
+      start := index + 2
+    else if let some instr := parseAllocationLine line then
+      path := (index + 1, instr) :: path
+  paths := ((if path.isEmpty then [(start, .blocked (.unknown .emptyPath))] else path.reverse) :: paths).reverse
+  let verdict := checkAllocationPaths (paths.map (List.map Prod.snd))
+  let diagnostics := if verdict = .unknown then
+    paths.filterMap fun entries =>
+      (allocationDiagnostic {} entries).map fun (line, reason) =>
+        s!"{reason} (IR line {line})"
+    else []
+  return (verdict, diagnostics)
+
 def parseEffectLine (line : String) : Option EffectInstr :=
   match lineWords line with
   | ["may-free", ptr] => some (.mayFree ptr)
@@ -121,11 +176,16 @@ def main (args : List String) : IO UInt32 := do
   | ["--explain", path] => explainFile path (← IO.FS.readFile path)
   | ["--paths", path] => report (checkPathFile (← IO.FS.readFile path))
   | ["--double-free", path] => report (checkPathFile (← IO.FS.readFile path) checkDoubleFreePaths)
+  | ["--mismatched-free", path] =>
+    let (verdict, diagnostics) := checkAllocationFile (← IO.FS.readFile path)
+    for diagnostic in diagnostics do
+      IO.eprintln diagnostic
+    report verdict
   | ["--effects", path] => report (checkEffectFile (← IO.FS.readFile path) [])
   | ["--effects", path, summaryPath] =>
     match parseSummaries (← IO.FS.readFile summaryPath) with
     | some summaries => report (checkEffectFile (← IO.FS.readFile path) summaries)
     | none => report .unknown
   | _ =>
-    IO.eprintln "Usage: qt-safe-coder [--explain | --paths | --double-free | --effects] <program.ir> [summaries]"
+    IO.eprintln "Usage: qt-safe-coder [--explain | --paths | --double-free | --mismatched-free | --effects] <program.ir> [summaries]"
     return 64

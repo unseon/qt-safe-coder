@@ -141,7 +141,9 @@ class Lower:
         self.fills = fills
         self.libc = libc
         self.malloc_objects = set()
+        self.track_allocation_family = False
         self.character_values = {}
+        self.literal_arrays = {}
         self.ir = []
         self.active = set()
         self.next_slot = 0
@@ -246,7 +248,13 @@ class Lower:
         owner = decl["id"]
         constructor = initializer
         heap = declared.endswith(" *")
+        heap_base = (self.track_allocation_family and heap
+                     and kind(initializer) == "ImplicitCastExpr"
+                     and initializer.get("castKind") == "DerivedToBase"
+                     and len(inner(initializer)) == 1)
         if heap:
+            if heap_base:
+                initializer, = inner(initializer)
             require(kind(initializer) == "CXXNewExpr" and not initializer.get("isArray")
                     and not initializer.get("isPlacement") and len(inner(initializer)) == 1,
                     "expected single companion object allocation")
@@ -265,13 +273,14 @@ class Lower:
         base, fields, trivial_dtor, _ = info
         args = inner(constructor)
         signature = constructor.get("ctorType", {}).get("qualType")
-        if base_ref:
+        if base_ref or heap_base:
             base_info = self.companion_classes.get(base)
-            require(declared == f"const {base} &" and not fields and trivial_dtor
+            expected_type = f"{base} *" if heap_base else f"const {base} &"
+            require(declared == expected_type and not fields and trivial_dtor
                     and base_info is not None and base_info[:3] == (None, (), True)
                     and signature == "void () noexcept" and not args,
                     "unsupported base reference construction")
-            self.companion_objects[owner] = (record, False, None, True)
+            self.companion_objects[owner] = (record, heap, None, True)
         else:
             require(declared == record + (" *" if heap else "") and base is None
                     and len(fields) == len(args) == 1,
@@ -283,7 +292,11 @@ class Lower:
     def destroy_companion(self, owner, heap):
         record, is_heap, binding, trivial = self.companion_objects[owner]
         require(heap == is_heap, "companion destruction does not match its storage duration")
-        if not trivial:
+        if trivial and heap:
+            # The tracked heap receiver reached here through a base pointer
+            # whose destructor is trivial and nonvirtual.
+            self.ir.append("unsupported nonvirtual-base-delete")
+        elif not trivial:
             self.companion_body(record, "CXXDestructorDecl", "void ()", binding=binding)
         del self.companion_objects[owner]
 
@@ -294,9 +307,11 @@ class Lower:
         owner = declaration_id(receiver)
         require(owner in self.companion_objects, "expected a tracked virtual receiver")
         record, heap, binding, trivial = self.companion_objects[owner]
-        require(trivial and not heap, "expected a scoped base reference")
+        require(trivial and (not heap or self.track_allocation_family), "expected a tracked base receiver")
         argument = self.pointer_value(args[0], pointers)
-        signature = f"void ({strip_implicit(args[0])['type']['qualType']}) const"
+        signature = f"void ({strip_implicit(args[0])['type']['qualType']})"
+        if not heap:
+            signature += " const"
         base = self.companion_classes[record][0]
         require(base and (member, signature) in self.companion_classes[base][3],
                 "expected a virtual method declared on the base class")
@@ -380,6 +395,8 @@ class Lower:
                 "expected a pointer-returning call with one argument")
         callee, arg = inner(call)
         target = declaration_id(callee)
+        if self.track_allocation_family and self.libc.get(target) in ("strdup", "wcsdup"):
+            return self.duplicate_literal_array(arg, return_type)
         require(target in self.functions and target not in self.active,
                 "unresolved or recursive pointer-returning call")
         fn = self.functions[target]
@@ -549,12 +566,32 @@ class Lower:
                 return index
         raise Unsupported("string has no known terminator")
 
-    def allocate(self, pointers, target, extent, array):
+    def duplicate_literal_array(self, arg, pointer_type):
+        if kind(arg) == "ImplicitCastExpr" and arg.get("castKind") == "NoOp" and len(inner(arg)) == 1:
+            arg, = inner(arg)
+        require(kind(arg) == "ImplicitCastExpr" and arg.get("castKind") == "ArrayToPointerDecay"
+                and len(inner(arg)) == 1, "expected a character array argument")
+        element, extent = self.literal_arrays.get(declaration_id(inner(arg)[0]), (None, None))
+        require(element is not None and pointer_type == f"{element} *",
+                "expected a tracked literal-initialized array of the matching character type")
+        success = next(self.branch_choices, None)
+        if success is None:
+            raise BranchChoiceNeeded
+        if not success:
+            return None, 0, False
+        binding = {}
+        self.allocate(binding, pointer_type, extent, True, "malloc")
+        return binding[pointer_type]
+
+    def allocate(self, pointers, target, extent, array, family=None):
         require(1 <= extent <= 100, "allocation exceeds the modeled bound")
         name = f"object_{self.next_slot}"
         self.next_slot += 1
         pointers[target] = (name, extent, array)
-        self.ir.append(f"alloc {name}")
+        if self.track_allocation_family and family is not None:
+            self.ir.append(f"alloc-family {name} {family}")
+        else:
+            self.ir.append(f"alloc {name}")
         return name
 
     def owner_field(self, expr, owner, field, parameter=None, other_owner=None):
@@ -596,9 +633,23 @@ class Lower:
                     return bytes(values[i] for i in range(index + 1))
             raise Unsupported("expected a terminated member string")
 
+        pending_null_check = False
+        member_known_null = False
+
         def lower_stmt(stmt):
-            nonlocal binding
+            nonlocal binding, pending_null_check, member_known_null
             parts = inner(stmt)
+            if pending_null_check:
+                require(kind(stmt) == "IfStmt" and len(parts) == 2,
+                        "expected an immediate terminating check of the owned allocation")
+                checked, null = binary(parts[0], "==")
+                self.owner_field(checked, owner, field)
+                require(is_null_pointer(null) and kind(parts[1]) == "CompoundStmt"
+                        and len(inner(parts[1])) == 1,
+                        "expected a null check of the owned allocation")
+                self.require_allocation_failure_exit(inner(parts[1])[0])
+                pending_null_check = False
+                return
             if kind(stmt) == "CompoundStmt":
                 for child in parts:
                     lower_stmt(child)
@@ -626,24 +677,69 @@ class Lower:
             elif kind(stmt) == "BinaryOperator":
                 lhs, rhs = binary(stmt, "=")
                 self.owner_field(lhs, owner, field)
-                require(kind(rhs) == "CXXNewExpr" and rhs.get("isArray") and not rhs.get("isPlacement")
-                        and not rhs.get("initStyle") and rhs["type"]["qualType"] == "char *"
-                        and len(inner(rhs)) == 1, "expected an owning character array allocation")
-                size, one = binary(inner(rhs)[0], "+")
+                if self.track_allocation_family and is_null_pointer(rhs):
+                    binding = None
+                    self.owners[owner] = record, binding
+                    member_known_null = True
+                    return
+                if (self.track_allocation_family and kind(rhs) == "CStyleCastExpr"
+                        and rhs.get("castKind") == "BitCast" and rhs["type"]["qualType"] == "char *"
+                        and len(inner(rhs)) == 1 and kind(inner(rhs)[0]) == "CallExpr"):
+                    call = inner(inner(rhs)[0])
+                    require(call, "expected an owned allocation call")
+                    allocator = self.libc.get(declaration_id(call[0]))
+                    require(allocator in ("malloc", "calloc", "realloc")
+                            and len(call) == (2 if allocator == "malloc" else 3),
+                            "unsupported owned allocation call")
+                    if allocator == "realloc":
+                        original = call[1]
+                        require(member_known_null and original.get("castKind") == "BitCast"
+                                and len(inner(original)) == 1, "expected realloc of a known null member")
+                        self.owner_field(inner(original)[0], owner, field)
+                    if allocator == "calloc":
+                        element_size = call[2]
+                        require(kind(element_size) == "UnaryExprOrTypeTraitExpr"
+                                and element_size.get("name") == "sizeof"
+                                and element_size.get("argType", {}).get("qualType") == "char",
+                                "expected calloc of character storage")
+                    size_expr = call[2] if allocator == "realloc" else call[1]
+                    family = "malloc"
+                    pending_null_check = True
+                else:
+                    require(kind(rhs) == "CXXNewExpr" and rhs.get("isArray") and not rhs.get("isPlacement")
+                            and not rhs.get("initStyle") and rhs["type"]["qualType"] == "char *"
+                            and len(inner(rhs)) == 1, "expected an owning character array allocation")
+                    size_expr = inner(rhs)[0]
+                    family = "new-array"
+                size, one = binary(size_expr, "+")
                 require(kind(size) == "CallExpr" and len(inner(size)) == 2 and literal(one) == 1
                         and self.libc.get(declaration_id(inner(size)[0])) == "strlen",
                         "expected allocation sized to a string plus its terminator")
                 data = string_bytes(inner(size)[1])
-                binding = self.allocate({}, field, len(data), True)
+                binding = self.allocate({}, field, len(data), True, family)
                 self.owners[owner] = record, binding
                 self.owner_extents[binding] = len(data)
+                member_known_null = False
             elif kind(stmt) == "CXXDeleteExpr":
-                require(stmt.get("isArray") and len(parts) == 1 and binding,
+                require(len(parts) == 1 and binding and
+                        (self.track_allocation_family or stmt.get("isArray")),
                         "expected deletion of the owned array")
                 self.owner_field(parts[0], owner, field)
-                self.ir.append(f"free {binding}")
+                if self.track_allocation_family:
+                    family = "new-array" if stmt.get("isArray") else "new"
+                    self.ir.append(f"release-family {binding} {family}")
+                else:
+                    self.ir.append(f"free {binding}")
                 self.freed_owner_buffers.add(binding)
             elif kind(stmt) == "CallExpr":
+                callee = declaration_id(parts[0])
+                if self.track_allocation_family and self.libc.get(callee) == "free":
+                    require(len(parts) == 2 and binding and parts[1].get("castKind") == "BitCast"
+                            and len(inner(parts[1])) == 1, "expected a direct free of the owned buffer")
+                    self.owner_field(inner(parts[1])[0], owner, field)
+                    self.ir.append(f"release-family {binding} malloc")
+                    self.freed_owner_buffers.add(binding)
+                    return
                 if len(parts) == 2 and self.printers.get(declaration_id(parts[0])) == "char *":
                     string_bytes(parts[1])
                     return
@@ -670,6 +766,7 @@ class Lower:
             body = body[:-1]
         for stmt in body:
             lower_stmt(stmt)
+        require(not pending_null_check, "missing terminating null check of the owned allocation")
 
     def construct_owner(self, decl, initializer):
         record = self.owner_records[decl["type"]["qualType"]]
@@ -695,6 +792,9 @@ class Lower:
                 self.owner_method(ctors[0], owner, other_owner=source)
             require(self.owners[owner][1], "copy did not initialize the owner")
             return
+        mutable_argument = self.track_allocation_family and ctor_type == "void (char *)"
+        if mutable_argument and arg.get("castKind") == "NoOp" and len(inner(arg)) == 1:
+            arg, = inner(arg)
         require(arg.get("castKind") == "ArrayToPointerDecay" and len(inner(arg)) == 1
                 and kind(inner(arg)[0]) == "StringLiteral", "expected a literal constructor argument")
         try:
@@ -702,7 +802,7 @@ class Lower:
         except ValueError as exc:
             raise Unsupported("unsupported string literal encoding") from exc
         require(value.isascii() and "\0" not in value, "expected a plain ASCII string literal")
-        require(ctor_type == "void (const char *)"
+        require((ctor_type == "void (const char *)" or mutable_argument)
                 and not any(kind(n) == "CXXCtorInitializer" for n in inner(ctors[0])),
                 "unsupported owning constructor")
         self.owners[owner] = record, None
@@ -716,7 +816,7 @@ class Lower:
                 and len(fields) == 1 and fields[0]["type"]["qualType"] == "char *",
                 "expected copy from a matching single-buffer owner")
 
-    def guarded_malloc(self, stmt, following, pointers):
+    def guarded_libc_allocation(self, stmt, following, pointers):
         if kind(stmt) != "BinaryOperator" or stmt.get("opcode") != "=":
             return False
         lhs, cast = binary(stmt, "=")
@@ -725,21 +825,42 @@ class Lower:
         require(len(inner(cast)) == 1, "expected one cast operand")
         call, = inner(cast)
         args = inner(call)
-        if kind(call) != "CallExpr" or len(args) != 2 or self.libc.get(declaration_id(args[0])) != "malloc":
+        if kind(call) != "CallExpr" or len(args) < 2:
+            return False
+        family = self.libc.get(declaration_id(args[0]))
+        if family != "malloc" and not (
+            self.track_allocation_family and family in ("calloc", "realloc")
+        ):
             return False
         target = declaration_id(lhs)
         ptr_type = lhs["type"]["qualType"]
         require(target in pointers and ptr_type == cast["type"]["qualType"]
                 and (ptr_type in POINTER_TYPES or ptr_type in self.record_fields.values()),
-                "unsupported malloc destination")
-        if kind(args[1]) == "BinaryOperator" and args[1].get("opcode") == "*":
-            count, size = binary(args[1], "*")
+                "unsupported allocation destination")
+        size = None
+        if family == "calloc":
+            require(len(args) == 3, "expected a calloc count and element size")
+            count, size = args[1:]
+        else:
+            if family == "realloc":
+                require(len(args) == 3, "expected a realloc pointer and size")
+                original = args[1]
+                if (kind(original) == "ImplicitCastExpr" and original.get("castKind") == "BitCast"
+                        and original["type"]["qualType"] == "void *" and len(inner(original)) == 1):
+                    original, = inner(original)
+                require(self.pointer_value(original, pointers)[0] is None,
+                        "only realloc of a known null pointer is supported")
+            else:
+                require(len(args) == 2, "expected a malloc size")
+            count = args[-1]
+            if kind(count) == "BinaryOperator" and count.get("opcode") == "*":
+                count, size = binary(count, "*")
+        if size is None:
+            require(ptr_type == "char *", "expected allocation size with sizeof")
+        else:
             require(kind(size) == "UnaryExprOrTypeTraitExpr" and size.get("name") == "sizeof"
                     and size.get("argType", {}).get("qualType") == ptr_type.removesuffix(" *"),
-                    "expected malloc size to match the pointer element type")
-        else:
-            require(ptr_type == "char *", "expected malloc size with sizeof")
-            count = args[1]
+                    "expected allocation size to match the pointer element type")
         require(kind(following) == "IfStmt" and len(inner(following)) == 2,
                 "malloc must be followed by a terminating null check")
         condition, failure = inner(following)
@@ -747,15 +868,17 @@ class Lower:
         require(declaration_id(checked) == target and is_null_pointer(null)
                 and kind(failure) == "CompoundStmt" and len(inner(failure)) == 1,
                 "expected an immediate malloc null check")
-        exit_call, = inner(failure)
+        self.require_allocation_failure_exit(inner(failure)[0])
+        self.malloc_objects.add(self.allocate(pointers, target, self.constant(count), True, "malloc"))
+        return True
+
+    def require_allocation_failure_exit(self, exit_call):
         exit_args = inner(exit_call)
         require(kind(exit_call) == "CallExpr" and len(exit_args) == 2
                 and self.libc.get(declaration_id(exit_args[0])) == "exit"
                 and kind(exit_args[1]) == "UnaryOperator" and exit_args[1].get("opcode") == "-"
                 and len(inner(exit_args[1])) == 1 and literal(inner(exit_args[1])[0]) == 1,
                 "expected malloc failure to terminate with exit(-1)")
-        self.malloc_objects.add(self.allocate(pointers, target, self.constant(count), True))
-        return True
 
     def statement(self, node, pointers, counters, indices=None):
         if kind(node) == "ExprWithCleanups" and len(inner(node)) == 1:
@@ -784,7 +907,7 @@ class Lower:
                     target = stmt.get("targetLabelDeclId")
                     require(target in labels, "goto across scope boundaries is unsupported")
                     i = labels[target]
-                elif self.guarded_malloc(stmt, children[i + 1] if i + 1 < len(children) else {},
+                elif self.guarded_libc_allocation(stmt, children[i + 1] if i + 1 < len(children) else {},
                                          local_pointers):
                     i += 2
                 else:
@@ -842,6 +965,22 @@ class Lower:
                             and (element_type in POINTER_TYPES or element_type in self.record_fields.values()),
                             "expected an empty standard container of modeled pointers")
                     self.containers[decl["id"]] = (*model, {})
+                elif (self.track_allocation_family
+                      and (chars := re.fullmatch(r"(char|wchar_t)\[(\d+)\]", decl_type))):
+                    require(kind(initializer or {}) == "StringLiteral",
+                            "expected a literal-initialized character array")
+                    element, capacity = chars.groups()
+                    raw = initializer["value"]
+                    if element == "wchar_t":
+                        require(raw.startswith('L"'), "expected a wide string literal")
+                        raw = raw[1:]
+                    try:
+                        value = json.loads(raw)
+                    except ValueError as exc:
+                        raise Unsupported("unsupported string literal encoding") from exc
+                    require(value.isascii() and "\0" not in value and len(value) < int(capacity),
+                            "expected a terminated ASCII string")
+                    self.literal_arrays[decl["id"]] = element, len(value) + 1
                 elif match := re.fullmatch(r"(.+ \*)\[(\d+)\]", decl_type):
                     ptr_type, count = match.groups()
                     require(initializer is None and 1 <= int(count) <= 100
@@ -923,7 +1062,7 @@ class Lower:
                                 and ctor.get("ctorType", {}).get("qualType") == "void () noexcept",
                                 "expected trivial default construction")
                     extent = literal(inner(rhs)[0]) if array else 1
-                    self.allocate(pointers, target, extent, array)
+                    self.allocate(pointers, target, extent, array, "new-array" if array else "new")
             else:
                 if kind(lhs) == "CXXOperatorCallExpr":
                     require(len(inner(lhs)) == 3, "expected a container subscript assignment")
@@ -976,9 +1115,14 @@ class Lower:
             name, _, array = self.pointer_value(children[0], pointers)
             if name is None:
                 return
-            require(name and name not in self.malloc_objects and array == node.get("isArray", False),
-                    "delete form mismatches allocation")
-            self.ir.append(f"free {name}")
+            array_delete = node.get("isArray", False)
+            if self.track_allocation_family:
+                family = "new-array" if array_delete else "new"
+                self.ir.append(f"release-family {name} {family}")
+            else:
+                require(name and name not in self.malloc_objects and array == array_delete,
+                        "delete form mismatches allocation")
+                self.ir.append(f"free {name}")
         elif node_kind == "IfStmt":
             require(len(children) in (2, 3), "unsupported conditional")
             cond = strip_implicit(children[0])
@@ -1053,8 +1197,10 @@ class Lower:
         elif node_kind == "CXXMemberCallExpr":
             member = children[0] if children else {}
             base = inner(member)
-            receiver = (declaration_id(base[0]) if len(base) == 1
-                        and kind(base[0]) == "DeclRefExpr" else None)
+            expression = base[0] if len(base) == 1 else {}
+            if self.track_allocation_family and member.get("isArrow"):
+                expression = strip_implicit(expression)
+            receiver = declaration_id(expression) if kind(expression) == "DeclRefExpr" else None
             if receiver in self.companion_objects:
                 self.dispatch_companion(node, pointers)
             elif receiver in self.owners:
@@ -1125,8 +1271,11 @@ class Lower:
                 name, _, _ = self.pointer_value(inner(children[1])[0], pointers)
                 if name is None:
                     return
-                require(name in self.malloc_objects, "free requires a tracked malloc allocation")
-                self.ir.append(f"free {name}")
+                if self.track_allocation_family:
+                    self.ir.append(f"release-family {name} malloc")
+                else:
+                    require(name in self.malloc_objects, "free requires a tracked malloc allocation")
+                    self.ir.append(f"free {name}")
             else:
                 self.call(callee, children[1:], pointers)
         elif node_kind == "ReturnStmt":
@@ -1230,6 +1379,10 @@ def prepare_translation_unit(ast, source, source_nodes, local_declarations, pref
              trusted_include_origins
              and not any(kind(child) == "CompoundStmt" for child in inner(n))}
     libc_types = {"malloc": {"void *(size_t)", "void *(unsigned long)"},
+                  "calloc": {"void *(size_t, size_t)", "void *(unsigned long, unsigned long)"},
+                  "realloc": {"void *(void *, size_t)", "void *(void *, unsigned long)"},
+                  "strdup": {"char *(const char *)"},
+                  "wcsdup": {"wchar_t *(const wchar_t *)"},
                   "free": {"void (void *)"},
                   "strlen": {"size_t (const char *)", "unsigned long (const char *)"},
                   "strcpy": {"char *(char *__restrict, const char *__restrict)",
@@ -1239,7 +1392,10 @@ def prepare_translation_unit(ast, source, source_nodes, local_declarations, pref
             if kind(n) == "FunctionDecl" and n.get("name") in libc_types
             and n["type"]["qualType"].removesuffix(" noexcept(true)") in libc_types[n["name"]]
             and n.get("loc", {}).get("includedFrom")
-            and any(kind(c) == "BuiltinAttr" for c in inner(n))}
+            and (any(kind(c) == "BuiltinAttr" for c in inner(n))
+                 or (n["name"] in ("strdup", "wcsdup") and n.get("mangledName") == n["name"]
+                     and n["loc"]["includedFrom"].get("file") in trusted_include_origins | {class_header}
+                     and any(kind(c) == "RestrictAttr" for c in inner(n))))}
     for node in declarations(ast):
         if node.get("name") in libc and any(kind(c) == "CompoundStmt" for c in inner(node)):
             libc.pop(node["name"])
@@ -1293,7 +1449,7 @@ def prepare_translation_unit(ast, source, source_nodes, local_declarations, pref
     }, owner_records, globals_by_id, pointer_record_fields, classes, methods, record_pointer_aliases, random_predicate
 
 
-def lower_program(units, entry):
+def lower_program(units, entry, *, track_allocation_family=False):
     """Lower the selected entry and serialize its modeled paths."""
     (functions, printer_names, integers, predicates, record_fields, fills, libc,
      owner_records, globals_by_id, pointer_record_fields, companion_records, companion_methods, record_pointer_aliases) = (
@@ -1332,6 +1488,7 @@ def lower_program(units, entry):
     while pending:
         choices = pending.pop()
         analysis = Lower(functions, printer_names, dict(integers), predicates, record_fields, fills, libc)
+        analysis.track_allocation_family = track_allocation_family
         analysis.owner_records = owner_records
         analysis.record_pointer_aliases = record_pointer_aliases
         analysis.global_pointers = dict(global_pointers)

@@ -333,6 +333,91 @@ theorem checkDoubleFreePaths_sound (accepted : checkDoubleFreePaths paths = .pas
       exact checkDoubleFree_sound (of_decide_eq_true ((List.all_eq_true.mp passed) path member))
     · contradiction
 
+inductive AllocationFamily where
+  | malloc
+  | scalarNew
+  | arrayNew
+  deriving DecidableEq, Repr
+
+inductive AllocationUnknown where
+  | unboundRelease
+  | unknownFamily
+  | unsupportedInstr
+  | unresolvedLifetime
+  | emptyPath
+  deriving DecidableEq, Repr
+
+inductive AllocationError where
+  | mismatch
+  | doubleFree
+  | invalidBaseDelete
+  | unknown (reason : AllocationUnknown)
+  deriving DecidableEq, Repr
+
+def AllocationError.verdict : AllocationError → Verdict
+  | .mismatch => .fail
+  | .doubleFree | .invalidBaseDelete | .unknown _ => .unknown
+
+inductive AllocationInstr where
+  | alloc (dst : String) (family : AllocationFamily)
+  | release (ptr : String) (required : AllocationFamily)
+  | base (instr : Instr)
+  | blocked (reason : AllocationError)
+
+structure AllocationState where
+  lifetime : State := initial
+  families : Nat → Option AllocationFamily := fun _ => none
+
+def AllocationState.allocate (s : AllocationState) (dst : String) (family : AllocationFamily) :
+    AllocationState :=
+  { lifetime := QtSafeCoder.allocate s.lifetime dst
+    families := fun obj => if obj = s.lifetime.next then some family else s.families obj }
+
+def allocationStep (s : AllocationState) : AllocationInstr → Except AllocationError AllocationState
+  | .alloc dst family => .ok (s.allocate dst family)
+  | .release ptr required => do
+    let some obj := s.lifetime.env ptr | .error (.unknown .unboundRelease)
+    if !s.lifetime.live obj then throw .doubleFree
+    let some family := s.families obj | .error (.unknown .unknownFamily)
+    if family = required then .ok { s with lifetime := destroy s.lifetime obj }
+    else .error .mismatch
+  | .base instr =>
+    match instr with
+    | .alloc _ | .alias _ _ | .read _ =>
+      match checkStep s.lifetime instr with
+      | .ok next => .ok { s with lifetime := next }
+      | .error _ => .error (.unknown .unresolvedLifetime)
+    | _ => .error (.unknown .unsupportedInstr)
+  | .blocked reason => .error reason
+
+def checkAllocationFrom (s : AllocationState) : List AllocationInstr → Verdict
+  | [] => .pass
+  | instr :: rest =>
+    match allocationStep s instr with
+    | .ok next => checkAllocationFrom next rest
+    | .error error => error.verdict
+
+/-- A release of a live object through an incompatible API after a successful prefix. -/
+inductive ReachesAllocationMismatch : AllocationState → List AllocationInstr → Prop where
+  | here : s.lifetime.env ptr = some obj → s.lifetime.live obj = true →
+      s.families obj = some family → family ≠ required →
+      ReachesAllocationMismatch s (.release ptr required :: rest)
+  | later : allocationStep s instr = .ok next → ReachesAllocationMismatch next rest →
+      ReachesAllocationMismatch s (instr :: rest)
+
+theorem checkAllocationFrom_rejects (fault : ReachesAllocationMismatch s path) :
+    checkAllocationFrom s path = .fail := by
+  induction fault with
+  | here bound live family mismatch =>
+    simp [checkAllocationFrom, allocationStep, AllocationError.verdict, bound, live, family, mismatch]
+  | later step _ ih => simpa [checkAllocationFrom, step] using ih
+
+def checkAllocationPaths (paths : List (List AllocationInstr)) : Verdict :=
+  let results := paths.map (checkAllocationFrom {})
+  if results.contains .fail then .fail
+  else if !results.isEmpty && results.all (· == .pass) then .pass
+  else .unknown
+
 inductive CallEffect where
   | preservesLiveness
   | mayFree

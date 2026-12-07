@@ -68,7 +68,7 @@ for a documented subset of C++ and Qt.
 | ---: | --- | --- | --- | --- | --- |
 | 1 | Use-after-free | [CWE-416](https://cwe.mitre.org/data/definitions/416.html) | Full Juliet sweep complete | [459 / 459 (100%)](docs/juliet-uaf.md) | All 459 good controls passed. |
 | 2 | [Double free](docs/juliet-double-free.md) | [CWE-415](https://cwe.mitre.org/data/definitions/415.html) | Full Juliet sweep complete | [928 / 962 (96.5%)](docs/juliet-double-free.md) | 34 bad entries were inconclusive (14 unknown, 20 unsupported). |
-| 3 | Mismatched allocation and deallocation | [CWE-762](https://cwe.mitre.org/data/definitions/762.html) | In progress | 3 / 3 (local smoke test) | All 3 sampled good controls passed. The full 3,564-case sweep is pending. |
+| 3 | Mismatched allocation and deallocation | [CWE-762](https://cwe.mitre.org/data/definitions/762.html) | Full Juliet baseline complete | [3,398 / 3,564 (95.3%)](docs/juliet-mismatched-deallocation.md#full-manifest-baseline) | A follow-up detected 82 additional bad entries in 86 targeted retests. |
 | 4 | Free of an interior pointer | [CWE-761](https://cwe.mitre.org/data/definitions/761.html) | Planned | — | Track the pointer's offset from the allocation base. |
 | 5 | Free of non-heap memory | [CWE-590](https://cwe.mitre.org/data/definitions/590.html) | Planned | — | Track whether a pointer refers to heap, stack, or static storage. |
 | 6 | Null pointer dereference | [CWE-476](https://cwe.mitre.org/data/definitions/476.html) | Planned | — | Carry null-check results along each path. |
