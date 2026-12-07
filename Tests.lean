@@ -163,3 +163,18 @@ example : checkAllocationPaths
 
 example : checkAllocationPaths
     [[.alloc "p" .malloc, .release "p" .malloc, .base .unsupported]] = .unknown := rfl
+
+example : checkAllocationPaths
+    [[.alloc "p" .malloc, .offset "q" "p" 1, .release "q" .malloc]] true = .fail := rfl
+
+example : checkAllocationPaths
+    [[.alloc "p" .malloc, .offset "q" "p" 1, .base (.alias "r" "q"),
+      .offset "r" "r" (-1), .release "r" .malloc]] true = .pass := rfl
+
+example : checkAllocationPaths
+    [[.alloc "p" .malloc, .offset "q" "p" 1, .release "p" .malloc]] true = .pass := rfl
+
+example : checkAllocationPaths
+    [[.alloc "p" .malloc, .offset "q" "p" 1, .release "q" .malloc]] = .unknown := rfl
+
+#print axioms QtSafeCoder.checkInteriorRelease_rejects

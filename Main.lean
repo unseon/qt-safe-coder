@@ -47,6 +47,8 @@ def parseAllocationLine (line : String) : Option AllocationInstr :=
   match lineWords code with
   | ["alloc-family", dst, family] =>
     some ((parseAllocationFamily family).map (.alloc dst) |>.getD (.base .unsupported))
+  | ["offset", dst, src, delta] =>
+    some ((delta.toInt?).map (.offset dst src) |>.getD (.base .unsupported))
   | ["unsupported", "nonvirtual-base-delete"] => some (.blocked .invalidBaseDelete)
   | ["release-family", ptr, family] =>
     some ((parseAllocationFamily family).map (.release ptr) |>.getD (.base .unsupported))
@@ -59,18 +61,21 @@ def describeAllocationUnknown : AllocationUnknown → String
   | .unresolvedLifetime => "U005 read or alias has no valid lifetime transition"
   | .emptyPath => "U007 IR path contains no instructions"
 
-def allocationDiagnostic (s : AllocationState) : List (Nat × AllocationInstr) →
+def allocationDiagnostic (s : AllocationState) (checkOffset : Bool) : List (Nat × AllocationInstr) →
     Option (Nat × String)
   | [] => none
   | (line, instr) :: rest =>
     match allocationStep s instr with
-    | .ok next => allocationDiagnostic next rest
+    | .ok next => allocationDiagnostic next checkOffset rest
     | .error (.unknown reason) => some (line, describeAllocationUnknown reason)
-    | .error .doubleFree => some (line, "CWE-415 double free detected before a CWE-762 verdict")
-    | .error .invalidBaseDelete => some (line, "Invalid delete through a base pointer with a nonvirtual destructor")
-    | .error .mismatch => none
+    | .error .doubleFree => some (line, "CWE-415 double free detected before the requested verdict")
+    | .error .invalidBaseDelete => some (line, "FAIL CWE-404 invalid delete through a base pointer with a nonvirtual destructor")
+    | .error .interiorRelease =>
+      some (line, "FAIL CWE-761 release of a pointer outside the allocation start")
+    | .error .mismatch =>
+      if checkOffset then some (line, "FAIL CWE-762 mismatched allocation and deallocation") else none
 
-def checkAllocationFile (contents : String) : Verdict × List String := Id.run do
+def checkAllocationFile (contents : String) (checkOffset : Bool := false) : Verdict × List String := Id.run do
   let lines := (contents.splitOn "\n").zipIdx
   let mut paths : List (List (Nat × AllocationInstr)) := []
   let mut path : List (Nat × AllocationInstr) := []
@@ -83,10 +88,10 @@ def checkAllocationFile (contents : String) : Verdict × List String := Id.run d
     else if let some instr := parseAllocationLine line then
       path := (index + 1, instr) :: path
   paths := ((if path.isEmpty then [(start, .blocked (.unknown .emptyPath))] else path.reverse) :: paths).reverse
-  let verdict := checkAllocationPaths (paths.map (List.map Prod.snd))
+  let verdict := checkAllocationPaths (paths.map (List.map Prod.snd)) checkOffset
   let diagnostics := if verdict = .unknown then
     paths.filterMap fun entries =>
-      (allocationDiagnostic {} entries).map fun (line, reason) =>
+      (allocationDiagnostic {} checkOffset entries).map fun (line, reason) =>
         s!"{reason} (IR line {line})"
     else []
   return (verdict, diagnostics)
@@ -176,16 +181,19 @@ def main (args : List String) : IO UInt32 := do
   | ["--explain", path] => explainFile path (← IO.FS.readFile path)
   | ["--paths", path] => report (checkPathFile (← IO.FS.readFile path))
   | ["--double-free", path] => report (checkPathFile (← IO.FS.readFile path) checkDoubleFreePaths)
-  | ["--mismatched-free", path] =>
-    let (verdict, diagnostics) := checkAllocationFile (← IO.FS.readFile path)
-    for diagnostic in diagnostics do
-      IO.eprintln diagnostic
-    report verdict
   | ["--effects", path] => report (checkEffectFile (← IO.FS.readFile path) [])
   | ["--effects", path, summaryPath] =>
     match parseSummaries (← IO.FS.readFile summaryPath) with
     | some summaries => report (checkEffectFile (← IO.FS.readFile path) summaries)
     | none => report .unknown
+  | [mode, path] => do
+    if mode != "--mismatched-free" && mode != "--interior-free" then
+      IO.eprintln s!"Unknown analysis mode: {mode}"
+      return 64
+    let (verdict, diagnostics) := checkAllocationFile (← IO.FS.readFile path) (mode == "--interior-free")
+    for diagnostic in diagnostics do
+      IO.eprintln diagnostic
+    report verdict
   | _ =>
-    IO.eprintln "Usage: qt-safe-coder [--explain | --paths | --double-free | --mismatched-free | --effects] <program.ir> [summaries]"
+    IO.eprintln "Usage: qt-safe-coder [--explain | --paths | --double-free | --mismatched-free | --interior-free | --effects] <program.ir> [summaries]"
     return 64

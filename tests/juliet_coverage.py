@@ -17,9 +17,10 @@ REPO = Path(__file__).resolve().parents[1]
 TEST_DIRS = {
     "415": "CWE415_Double_Free",
     "416": "CWE416_Use_After_Free",
+    "761": "CWE761_Free_Pointer_Not_at_Start_of_Buffer",
     "762": "CWE762_Mismatched_Memory_Management_Routines",
 }
-CHECKER_MODES = {"415": "--double-free", "416": "--paths", "762": "--mismatched-free"}
+CHECKER_MODES = {"415": "--double-free", "416": "--paths", "761": "--interior-free", "762": "--mismatched-free"}
 
 
 def read_cases(suite, cwe="416"):
@@ -34,7 +35,7 @@ def evaluate(args, scratch, case, entry):
     files = tuple(file for file in case if not file.endswith(".h"))
     if not files:
         return (";".join(case), "multi-file", entry, "UNSUPPORTED", "no translation unit in the case")
-    variants = "1234" if args.cwe == "762" else "134"
+    variants = "1234" if args.cwe in ("761", "762") else "134"
     class_source = rf"(.+_8[{variants}])a\.cpp"
     source_name = next((file for file in files if re.fullmatch(class_source, file)), files[0])
     class_group = re.fullmatch(class_source, source_name)
@@ -46,8 +47,8 @@ def evaluate(args, scratch, case, entry):
         match = re.fullmatch(r"(.+_(?:22|5[1-4]|6[1-8]|7[2-4]))a\.(c|cpp)", source_name)
         expected = tuple(f"{match[1]}{suffix}.{match[2]}" for suffix in "bcde"[:len(case) - 1]) if match else ()
         if class_group:
-            expected = tuple(f"{class_group[1]}_{suffix}.cpp"
-                             for suffix in ("bad", "goodB2G", "goodG2B"))
+            class_members = ("bad", "goodB2G", "goodG2B") if len(files) == 4 else ("bad", "goodB2G")
+            expected = tuple(f"{class_group[1]}_{suffix}.cpp" for suffix in class_members)
         elif source_name.endswith("_bad.cpp"):
             expected = (f"{source_name.removesuffix('_bad.cpp')}_good1.cpp",)
         if (set(files) != {source_name, *expected}
@@ -60,7 +61,7 @@ def evaluate(args, scratch, case, entry):
             companions += ["--companion", str(args.sources[name])]
     if source is None:
         return (";".join(case), form, entry, "UNSUPPORTED", "source is absent from the archive")
-    lowering_flags = ["--allocation-family"] if args.cwe == "762" else []
+    lowering_flags = {"761": ["--pointer-offsets"], "762": ["--allocation-family"]}.get(args.cwe, [])
     try:
         translated = subprocess.run(
             [sys.executable, str(REPO / "tools/juliet_to_ir.py"), str(source),
@@ -71,7 +72,7 @@ def evaluate(args, scratch, case, entry):
         if translated.returncode == 2 and translated.stdout.strip() == "unsupported":
             status = "COMPILER_ERROR" if "returned non-zero exit status" in translated.stderr else "UNKNOWN"
             message = detail[-1] if detail else ""
-            if args.cwe == "762" and status == "UNKNOWN":
+            if args.cwe in ("761", "762") and status == "UNKNOWN":
                 message = f"U100 source could not be lowered: {message}"
             return (";".join(case), form, entry, status, message)
         if translated.returncode or not translated.stdout.strip():

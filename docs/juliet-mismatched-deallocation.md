@@ -29,10 +29,14 @@ in the TSV's `detail` field, including source-lowering failures.
 | U007 | The IR path contains no instructions. |
 | U100 | The source lowerer stopped. The diagnostic includes its specific reason. |
 
-A repeated release of a known allocation and an invalid delete through a
-base pointer with a nonvirtual destructor are reported as findings. The
-CWE-762 verdict remains inconclusive when one of those findings stops
-the path before a CWE-762 verdict. The saved
+A repeated release of a known allocation is reported as a CWE-415 finding.
+`FAIL CWE-404` reports deletion of a derived object through a base
+pointer with a nonvirtual destructor. This follows
+[Cppcheck's CWE-404 mapping](https://github.com/danmar/cppcheck/blob/e246286a559b83b1a6d0ac63aff1d0d3b251bcca/lib/checkclass.cpp#L2242-L2255)
+for improper resource release and corresponds to
+[CERT C++ OOP52-CPP](https://www.mathworks.com/help/bugfinder/ref/certcoop52cpp.html).
+The CWE-762 verdict remains inconclusive when either finding stops a path before a CWE-762
+verdict. The saved
 baseline and follow-up TSVs below predate the new diagnostic format.
 
 ## Initial results on Juliet C/C++ 1.3

@@ -157,16 +157,17 @@ def lower(args):
                 file.stem == f"{namespace_name}{suffix}"
                 for file, suffix in zip(sources, "abcde")
             )
-            class_group = [file.stem for file in sources[1:]] == [
-                f"{namespace_name}_{suffix}" for suffix in ("bad", "goodB2G", "goodG2B")
-            ]
+            class_members = [file.stem for file in sources[1:]]
+            class_prefix = [f"{namespace_name}_{suffix}" for suffix in ("bad", "goodB2G")]
+            class_group = class_members in (class_prefix, [*class_prefix, f"{namespace_name}_goodG2B"])
             require(normal_group or class_group, "expected a matching group of Juliet translation units")
     units = [translation_unit(args.clang, file, support, namespace_name, str(i) if paired else None)
              for i, file in enumerate(sources)]
     entry_name = f"{namespace_name}_{args.entry}" if c_mode else args.entry
     entry = [fn["id"] for fn in units[0][0].values() if fn.get("name") == entry_name]
     require(len(entry) == 1, "the requested entry point is missing or ambiguous")
-    return lower_program(units, entry[0], track_allocation_family=args.allocation_family)
+    return lower_program(units, entry[0], track_allocation_family=args.allocation_family,
+                         track_pointer_offsets=args.pointer_offsets)
 
 
 def main():
@@ -178,6 +179,7 @@ def main():
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--allocation-family", action="store_true",
                         help="preserve allocation and release families in IR")
+    parser.add_argument("--pointer-offsets", action="store_true", help="preserve pointer offsets in IR")
     args = parser.parse_args()
     try:
         print(lower(args))

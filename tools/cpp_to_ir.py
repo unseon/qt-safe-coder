@@ -1,8 +1,10 @@
 """Lower supported Clang C/C++ AST operations to lifetime IR."""
 
 import json
+from pathlib import Path
 import re
 import subprocess
+import sys
 
 
 POINTER_TYPES = {"int *", "long *", "int64_t *", "char *", "wchar_t *"}
@@ -18,6 +20,14 @@ class Unsupported(Exception):
 
 class BranchChoiceNeeded(Exception):
     pass
+
+
+class ExternalInputRemainder(Exception):
+    """Stop a path whose external input is outside the concrete witnesses."""
+
+
+class LoopBreak(Exception):
+    """Stop the innermost interpreted loop."""
 
 
 class PointerReturn(Exception):
@@ -142,6 +152,19 @@ class Lower:
         self.libc = libc
         self.malloc_objects = set()
         self.track_allocation_family = False
+        self.track_pointer_offsets = False
+        self.pointer_positions = {}
+        self.environment_lookup = None
+        self.expired_environment_storage = set()
+        self.environment_storage = None
+        self.abstract_environment = None
+        self.abstract_strings = {}
+        self.line_input_seen = False
+        self.file_open_seen = False
+        self.open_files = set()
+        self.socket_states = {}
+        self.socket_addresses = {}
+        self.socket_input_seen = False
         self.character_values = {}
         self.literal_arrays = {}
         self.ir = []
@@ -188,10 +211,25 @@ class Lower:
             return first + second if operator == "+" else first - second
         return literal(expr)
 
-    def pointer_value(self, expr, pointers):
+    def pointer_value(self, expr, pointers, indices=None):
+        binding = self.resolve_pointer(expr, pointers, indices)
+        name = binding[0]
+        base, _ = self.pointer_positions.get(name, (name, 0))
+        if base in self.expired_environment_storage:
+            raise ExternalInputRemainder
+        return binding
+
+    def resolve_pointer(self, expr, pointers, indices):
         if is_null_pointer(expr):
             return None, 0, False
         expr = strip_implicit(unwrap_temporary(expr, {"ExprWithCleanups"}))
+        if self.track_pointer_offsets and kind(expr) == "BinaryOperator" and expr.get("opcode") in ("+", "-"):
+            operator = expr["opcode"]
+            left, right = binary(expr, operator)
+            if operator == "+" and not left["type"]["qualType"].endswith(" *"):
+                left, right = right, left
+            value = self.scalar_value(right, pointers, indices or {})
+            return self.shift_pointer(self.pointer_value(left, pointers, indices), value if operator == "+" else -value)
         if kind(expr) in ("CXXOperatorCallExpr", "CXXMemberCallExpr"):
             values, key = self.container_element(expr)
             require(key in values, "expected an existing container element")
@@ -391,10 +429,32 @@ class Lower:
         return values, index
 
     def call_pointer_helper(self, call, pointers, return_type):
-        require(kind(call) == "CallExpr" and len(inner(call)) == 2,
+        parts = inner(call)
+        if self.track_pointer_offsets and kind(call) == "CallExpr" and len(parts) == 3:
+            callee = self.libc.get(declaration_id(parts[0]))
+            if callee in ("strchr", "wcschr"):
+                arg = parts[1]
+                if arg.get("castKind") == "NoOp" and len(inner(arg)) == 1:
+                    arg, = inner(arg)
+                binding = self.pointer_value(arg, pointers)
+                name, extent, _ = binding
+                base, start = self.character_position(name, extent, 0)
+                needle = self.scalar_value(parts[2], pointers, {})
+                known = self.character_values.get(base, {})
+                self.ir.append(f"read {base}")
+                for pos in range(start, extent):
+                    require(pos in known, "string search value is not known")
+                    if known[pos] == needle:
+                        return self.shift_pointer(binding, pos - start)
+                    if known[pos] == 0:
+                        return None, 0, False
+                raise Unsupported("string search has no terminator")
+        require(kind(call) == "CallExpr" and len(parts) == 2,
                 "expected a pointer-returning call with one argument")
         callee, arg = inner(call)
         target = declaration_id(callee)
+        if self.track_pointer_offsets and self.libc.get(target) == "getenv":
+            return self.environment_pointer(arg, return_type)
         if self.track_allocation_family and self.libc.get(target) in ("strdup", "wcsdup"):
             return self.duplicate_literal_array(arg, return_type)
         require(target in self.functions and target not in self.active,
@@ -501,9 +561,425 @@ class Lower:
         if caller_slot is not None:
             caller_pointers[caller_slot] = bindings[param["id"]]
 
+    def environment_pointer(self, arg, pointer_type):
+        require(pointer_type == "char *", "expected a narrow environment lookup")
+        if arg.get("castKind") == "NoOp" and len(inner(arg)) == 1:
+            arg, = inner(arg)
+        require(arg.get("castKind") == "ArrayToPointerDecay" and len(inner(arg)) == 1
+                and kind(inner(arg)[0]) == "StringLiteral", "expected a literal environment key")
+        try:
+            key = json.loads(inner(arg)[0]["value"])
+        except ValueError as exc:
+            raise Unsupported("unsupported environment key encoding") from exc
+        require(key and key.isascii() and "=" not in key and "\0" not in key, "unsupported environment key")
+        if self.environment_lookup is None:
+            present = self.input_choice()
+            witness = self.input_choice() if present else False
+            self.environment_lookup = key, present, witness
+        else:
+            old_key, present, witness = self.environment_lookup
+            if old_key != key:
+                raise ExternalInputRemainder
+        if not present:
+            return None, 0, False
+        if self.environment_storage is not None:
+            self.expired_environment_storage.add(self.environment_storage)
+        slot = {}
+        name = self.allocate(slot, key, 2, True)
+        self.environment_storage = name
+        if witness:
+            self.character_values[name] = {0: ord("A"), 1: 0}
+        else:
+            # The borrowed string's extent is opaque. Only a bounded
+            # strncat contract may consume it on this path.
+            self.abstract_environment = name
+        return slot[key]
+
+    def append_known_string(self, arguments, pointers, indices):
+        require(len(arguments) == 3, "expected a bounded string append")
+        destination, source, limit = arguments
+        dst, extent, _ = self.pointer_value(destination, pointers, indices)
+        src, _, _ = self.pointer_value(source, pointers, indices)
+        count = self.scalar_value(limit, pointers, indices)
+        require(count >= 0, "unsupported string append limit")
+        dst_id, start = self.character_position(dst, extent, 0)
+        src_id, src_start = self.pointer_positions.get(src, (src, 0))
+        require(src and src_id != dst_id and dst_id != self.environment_storage,
+                "string append needs a writable destination and disjoint source")
+        dst_values = self.character_values.get(dst_id, {})
+        src_values = self.character_values.get(src_id, {})
+        while start in dst_values and dst_values[start] != 0:
+            start += 1
+        require(start in dst_values and start < extent, "destination string is not terminated")
+        if src_id == self.abstract_environment:
+            if src_start != 0 or start + count >= extent:
+                raise ExternalInputRemainder
+            self.abstract_strings[dst_id] = start + count
+            self.character_values.pop(dst_id, None)
+            self.ir.extend((f"read {dst_id}", f"read {src_id}"))
+            return
+        copied = []
+        for index in range(count):
+            require(index + src_start in src_values, "source string value is not known")
+            value = src_values[index + src_start]
+            if value == 0:
+                break
+            copied.append(value)
+        require(start + len(copied) < extent, "string append exceeds its allocation")
+        dst_values.update(enumerate([*copied, 0], start))
+        self.ir.extend((f"read {dst_id}", f"read {src_id}"))
+
+    def input_choice(self):
+        choice = next(self.branch_choices, None)
+        if choice is None:
+            raise BranchChoiceNeeded
+        return choice
+
+    def open_input_file(self, args):
+        require(len(args) == 2, "expected a file path and mode")
+        literals = []
+        for arg in args:
+            if arg.get("castKind") == "NoOp" and len(inner(arg)) == 1:
+                arg, = inner(arg)
+            require(arg.get("castKind") == "ArrayToPointerDecay" and len(inner(arg)) == 1
+                    and kind(inner(arg)[0]) == "StringLiteral", "expected a literal file path and mode")
+            try:
+                literals.append(json.loads(inner(arg)[0]["value"]))
+            except ValueError as exc:
+                raise Unsupported("unsupported file path or mode encoding") from exc
+        path, mode = literals
+        require(path and "\0" not in path and mode in ("r", "rb"), "unsupported input file mode or path")
+        if self.file_open_seen:
+            raise ExternalInputRemainder
+        self.file_open_seen = True
+        if not self.input_choice():
+            return None, 0, False
+        handle = f"stream_{self.next_slot}"
+        self.next_slot += 1
+        self.open_files.add(handle)
+        return handle, 0, False
+
+    def read_input_line(self, args, pointers, indices):
+        require(len(args) == 3, "expected a line buffer, count, and stream")
+        destination, length, stream = args
+        stream_id = declaration_id(stream)
+        if self.libc.get(stream_id) != "stdin":
+            handle, _, _ = self.pointer_value(stream, pointers, indices)
+            require(handle in self.open_files, "line input uses an untracked stream")
+        name, extent, array = self.pointer_value(destination, pointers, indices)
+        count = self.scalar_value(length, pointers, indices)
+        base, start = self.character_position(name, extent, 0)
+        require(array and base != self.environment_storage and 2 <= count <= extent - start,
+                "line input needs a writable buffer and an in-range count")
+        if self.line_input_seen:
+            raise ExternalInputRemainder
+        self.line_input_seen = True
+        if not self.input_choice():
+            return False
+        if not self.input_choice():
+            raise ExternalInputRemainder
+        # A single-line stream containing ASCII A and EOF is a feasible witness.
+        self.character_values.setdefault(base, {}).update({start: ord("A"), start + 1: 0})
+        self.ir.append(f"read {base}")
+        return True
+
+    def offset_condition(self, node, pointers, indices):
+        if node.get("castKind") == "PointerToBoolean" and len(inner(node)) == 1:
+            return self.pointer_value(inner(node)[0], pointers, indices)[0] is not None
+        node = strip_implicit(node)
+        operator = node.get("opcode") if kind(node) == "BinaryOperator" else None
+        if operator is None:
+            if kind(node) == "DeclRefExpr" and node["type"]["qualType"].endswith(" *"):
+                return self.pointer_value(node, pointers, indices)[0] is not None
+            if kind(node) == "CallExpr" and len(inner(node)) == 1:
+                if declaration_id(inner(node)[0]) in self.random_predicates:
+                    return self.input_choice()
+            return self.scalar_value(node, pointers, indices) != 0
+        left, right = binary(node, operator)
+        if operator == "&&":
+            return self.offset_condition(left, pointers, indices) and self.offset_condition(right, pointers, indices)
+        if operator == "||":
+            return self.offset_condition(left, pointers, indices) or self.offset_condition(right, pointers, indices)
+        if operator in ("==", "!=") and is_null_pointer(right):
+            call = strip_implicit(left)
+            if kind(call) == "CallExpr" and inner(call):
+                callee = self.libc.get(declaration_id(inner(call)[0]))
+                require(callee in ("fgets", "fgetws"), "unsupported pointer-returning condition")
+                present = self.read_input_line(inner(call)[1:], pointers, indices)
+            else:
+                present = self.pointer_value(left, pointers, indices)[0] is not None
+            return present if operator == "!=" else not present
+        require(operator in ("==", "!=", "<", ">", "<=", ">="), "unsupported comparison")
+        a, b = (self.scalar_value(arg, pointers, indices) for arg in (left, right))
+        return {"==": a == b, "!=": a != b, "<": a < b, ">": a > b, "<=": a <= b, ">=": a >= b}[operator]
+
+    def socket_address_field(self, expr):
+        fields = []
+        while kind(expr) == "MemberExpr" and len(inner(expr)) == 1:
+            fields.append(expr["name"])
+            expr, = inner(expr)
+        ident = declaration_id(expr)
+        require(ident in self.socket_addresses, "expected a tracked IPv4 socket address")
+        field = ".".join(reversed(fields))
+        require(field in ("sin_family", "sin_addr.s_addr", "sin_port"), "unsupported IPv4 address field")
+        return self.socket_addresses[ident], field
+
+    def socket_address_argument(self, expr):
+        while expr.get("castKind") in ("BitCast", "NoOp") and len(inner(expr)) == 1:
+            expr, = inner(expr)
+        require(kind(expr) == "UnaryOperator" and expr.get("opcode") == "&" and len(inner(expr)) == 1,
+                "expected the address of an IPv4 socket record")
+        return self.socket_addresses.get(declaration_id(inner(expr)[0]))
+
+    def socket_scalar_call(self, callee, args, pointers, indices):
+        require(sys.platform == "linux" and sys.byteorder == "little",
+                "socket witnesses require the modeled Linux ABI")
+
+        def value(arg):
+            return self.scalar_value(arg, pointers, indices)
+
+        if callee == "inet_addr":
+            require(len(args) == 1, "expected one IPv4 literal")
+            arg = args[0]
+            if arg.get("castKind") == "NoOp" and len(inner(arg)) == 1:
+                arg, = inner(arg)
+            require(arg.get("castKind") == "ArrayToPointerDecay" and len(inner(arg)) == 1
+                    and kind(inner(arg)[0]) == "StringLiteral", "expected an IPv4 literal")
+            require(inner(arg)[0]["value"] == '"127.0.0.1"', "only loopback connect is modeled")
+            return int.from_bytes(b"\x7f\x00\x00\x01", "little")
+        if callee == "htons":
+            require(len(args) == 1, "expected a port")
+            port = value(args[0])
+            require(0 < port <= 65535, "expected a nonzero TCP port")
+            return int.from_bytes(port.to_bytes(2, "big"), "little")
+        if callee == "socket":
+            require(len(args) == 3 and tuple(map(value, args)) == (2, 1, 6), "expected an IPv4 TCP stream")
+            if not self.input_choice():
+                raise ExternalInputRemainder
+            descriptor = 1000 + self.next_slot
+            self.next_slot += 1
+            self.socket_states[descriptor] = "created"
+            return descriptor
+        require(args, "expected a socket descriptor")
+        descriptor = value(args[0])
+        state = self.socket_states.get(descriptor)
+        require(state is not None, "socket call uses an untracked descriptor")
+        if callee in ("connect", "bind"):
+            require(len(args) == 3 and state == "created" and value(args[2]) == 16,
+                    "expected an unconfigured Linux IPv4 socket")
+            address = self.socket_address_argument(args[1])
+            expected_address = 16777343 if callee == "connect" else 0
+            require(address is not None and address.get("sin_family") == 2
+                    and address.get("sin_addr.s_addr") == expected_address and address.get("sin_port", 0),
+                    "expected a configured loopback endpoint or wildcard listener")
+            self.socket_states[descriptor] = "connected" if callee == "connect" else "bound"
+            return 0
+        if callee == "listen":
+            require(len(args) == 2 and state == "bound" and value(args[1]) > 0,
+                    "expected a bound socket and positive backlog")
+            self.socket_states[descriptor] = "listening"
+            return 0
+        if callee == "accept":
+            require(len(args) == 3 and state == "listening" and all(is_null_pointer(arg) for arg in args[1:]),
+                    "expected accept without an address output")
+            peer = 1000 + self.next_slot
+            self.next_slot += 1
+            self.socket_states[peer] = "connected"
+            return peer
+        require(callee == "recv" and len(args) == 4 and state == "connected" and value(args[3]) == 0,
+                "expected an ordinary TCP receive")
+        buffer = args[1]
+        while (kind(buffer) == "ParenExpr" or buffer.get("castKind") in ("BitCast", "NoOp")) and len(inner(buffer)) == 1:
+            buffer, = inner(buffer)
+        pointer_type = buffer["type"]["qualType"]
+        widths = {"char *": 1, "wchar_t *": 4}
+        require(pointer_type in widths and not self.socket_input_seen, "unsupported receive buffer or repeated receive")
+        self.socket_input_seen = True
+        name, extent, array = self.pointer_value(buffer, pointers, indices)
+        base, start = self.character_position(name, extent, 0)
+        width = widths[pointer_type]
+        require(array and base != self.environment_storage and width <= value(args[2]) <= (extent - start) * width,
+                "receive exceeds the tracked buffer")
+        # Only a concrete success witness is modeled. The alternate socket
+        # branch already leaves the remaining executions inconclusive.
+        self.character_values.setdefault(base, {})[start] = ord("A")
+        self.ir.append(f"read {base}")
+        return width
+
+    def shift_pointer(self, binding, delta):
+        name, extent, is_array = binding
+        require(name and is_array, "pointer arithmetic requires a tracked array")
+        base, start = self.pointer_positions.get(name, (name, 0))
+        if base == self.abstract_environment or base in self.expired_environment_storage:
+            raise ExternalInputRemainder
+        position = start + delta
+        require(0 <= position <= extent, "pointer arithmetic leaves its allocation")
+        alias = f"object_{self.next_slot}"
+        self.next_slot += 1
+        self.pointer_positions[alias] = (base, position)
+        self.ir.append(f"offset {alias} {name} {delta}")
+        return alias, extent, is_array
+
+    def character_position(self, name, extent, subscript):
+        base, position = self.pointer_positions.get(name, (name, 0))
+        if base in self.abstract_strings or base in self.expired_environment_storage or (
+            base is not None and base == self.abstract_environment
+        ):
+            raise ExternalInputRemainder
+        position += subscript
+        require(name and 0 <= position < extent, "character access is outside its allocation")
+        return base, position
+
+    def scalar_value(self, node, pointers, indices):
+        node = strip_implicit(node)
+        operands = inner(node)
+        if kind(node) == "CStyleCastExpr" and len(operands) == 1:
+            target = node["type"]["qualType"]
+            limits = {"int": (-2**31, 2**31), "in_addr_t": (0, 2**32)}
+            require(target in limits, "unsupported scalar cast")
+            value = self.scalar_value(operands[0], pointers, indices)
+            low, high = limits[target]
+            require(low <= value < high, "integer cast exceeds its modeled range")
+            return value
+        if kind(node) == "UnaryOperator" and node.get("opcode") == "-" and len(operands) == 1:
+            return -self.scalar_value(operands[0], pointers, indices)
+        if kind(node) == "UnaryExprOrTypeTraitExpr" and node.get("name") == "sizeof":
+            t = node.get("argType", {}).get("qualType")
+            if t is None and len(operands) == 1:
+                t = operands[0].get("type", {}).get("qualType")
+            sizes = {"char": 1, "wchar_t": 4, "struct sockaddr_in": 16}
+            require(t in sizes, "sizeof operand outside the modeled Linux data layout")
+            return sizes[t]
+        if kind(node) == "BinaryOperator" and node.get("opcode") in ("+", "-", "*", "/"):
+            left, right = (self.scalar_value(arg, pointers, indices) for arg in operands)
+            match node["opcode"]:
+                case "+": return left + right
+                case "-": return left - right
+                case "*": return left * right
+                case "/":
+                    require(left >= 0 and right > 0, "unsupported division operands")
+                    return left // right
+        if kind(node) == "ArraySubscriptExpr":
+            name, index = self.array_position(node, pointers, indices)
+        elif kind(node) == "UnaryOperator" and node.get("opcode") == "*":
+            ptr, = operands
+            name, extent, _ = self.pointer_value(ptr, pointers, indices)
+            name, index = self.character_position(name, extent, 0)
+        elif kind(node) == "CallExpr" and operands:
+            callee = self.libc.get(declaration_id(operands[0]))
+            if callee in ("strlen", "wcslen") and len(operands) == 2:
+                return self.string_length(operands[1], pointers, "char *" if callee == "strlen" else "wchar_t *")
+            if callee in ("socket", "bind", "connect", "listen", "accept", "recv", "htons", "inet_addr"):
+                return self.socket_scalar_call(callee, operands[1:], pointers, indices)
+            return self.constant(node, indices)
+        elif kind(node) == "CharacterLiteral":
+            return literal(node, ("CharacterLiteral",))
+        else:
+            return self.constant(node, indices)
+        known = self.character_values.get(name, {})
+        require(index in known, "character value is not known")
+        self.ir.append(f"read {name}")
+        return known[index]
+
+    def step_loop(self, node, pointers, counters, indices):
+        parts = inner(node)
+        if kind(node) == "BinaryOperator":
+            target, value = binary(node, "=")
+            counter = declaration_id(target)
+            require(counter in counters, "expected a tracked loop counter")
+            self.integers[counter] = self.scalar_value(value, pointers, indices)
+            return
+        require(kind(node) == "UnaryOperator" and len(parts) == 1
+                and node.get("opcode") in ("++", "--"), "unsupported loop increment")
+        target = declaration_id(parts[0])
+        delta = 1 if node["opcode"] == "++" else -1
+        if target in pointers:
+            pointers[target] = self.shift_pointer(pointers[target], delta)
+        else:
+            require(target in counters and target in self.integers, "expected an initialized loop counter")
+            self.integers[target] += delta
+
+    def summarize_readonly_scan(self, condition, increment, body, pointers, counters, indices):
+        """Check the effects of an indexed scan over a bounded terminated string."""
+        if condition.get("opcode") != "<" or len(inner(condition)) != 2:
+            return False
+        index, limit = map(strip_implicit, inner(condition))
+        if kind(index) != "DeclRefExpr" or kind(limit) != "CallExpr" or len(inner(limit)) != 2:
+            return False
+        callee, arg = inner(limit)
+        if self.libc.get(declaration_id(callee)) != "strlen":
+            return False
+        name, extent = self.string_pointer(arg, pointers, "char *", "NoOp")
+        base, offset = self.pointer_positions.get(name, (name, 0))
+        if base not in self.abstract_strings:
+            return False
+        try:
+            counter = declaration_id(index)
+            require(offset == 0 and self.abstract_strings[base] < extent
+                    and counter in counters and counter not in indices and self.integers.get(counter) == 0,
+                    "scan requires a zero-based local counter and in-bounds string")
+            require(kind(increment) == "UnaryOperator" and increment.get("opcode") == "++"
+                    and len(inner(increment)) == 1 and declaration_id(inner(increment)[0]) == counter,
+                    "scan may only increment its local counter")
+            stmts = inner(body) if kind(body) == "CompoundStmt" else [body]
+            require(len(stmts) == 1 and kind(stmts[0]) == "IfStmt" and len(inner(stmts[0])) == 2,
+                    "expected an optional early exit from the scan")
+            test, on_match = inner(stmts[0])
+            element, value = binary(strip_implicit(test), "==")
+            element = strip_implicit(element)
+            require(kind(element) == "ArraySubscriptExpr" and len(inner(element)) == 2,
+                    "expected a character read")
+            array, subscript = inner(element)
+            require(declaration_id(array) == declaration_id(arg) and declaration_id(subscript) == counter,
+                    "scan must read the bounded string at its current counter")
+            literal(value, ("CharacterLiteral", "IntegerLiteral"))
+            actions = inner(on_match) if kind(on_match) == "CompoundStmt" else [on_match]
+            require(actions and kind(actions[-1]) == "BreakStmt", "scan must stop on the match")
+            for action in actions[:-1]:
+                require(kind(action) == "CallExpr" and len(inner(action)) == 2,
+                        "unsupported effect inside scan")
+                printer, message = inner(action)
+                require(self.printers.get(declaration_id(printer)) == "char *",
+                        "scan may only call the modeled literal printer")
+                if message.get("castKind") == "NoOp" and len(inner(message)) == 1:
+                    message, = inner(message)
+                require(message.get("castKind") == "ArrayToPointerDecay" and len(inner(message)) == 1
+                        and kind(inner(message)[0]) == "StringLiteral", "expected a literal message")
+        except Unsupported as exc:
+            raise ExternalInputRemainder from exc
+        # An iteration can only read this allocation, print a literal,
+        # and change the local index. Its final value depends on the input.
+        self.ir.append(f"read {base}")
+        self.integers.pop(counter)
+        return True
+
+    def bounded_loop(self, children, pointers, counters, indices):
+        require(len(children) == 5 and not children[1], "unsupported for-loop shape")
+        init, _, condition, increment, body = children
+        if init:
+            self.step_loop(init, pointers, counters, indices)
+        if self.abstract_strings and self.summarize_readonly_scan(condition, increment, body, pointers, counters, indices):
+            return
+        operator = condition.get("opcode")
+        require(operator in ("<", "!=", "=="), "unsupported for-loop condition")
+        left, right = binary(condition, operator)
+        for _ in range(101):
+            a, b = (self.scalar_value(operand, pointers, indices) for operand in (left, right))
+            if not {"<": a < b, "!=": a != b, "==": a == b}[operator]:
+                return
+            try:
+                self.statement(body, pointers, counters, indices)
+            except LoopBreak:
+                return
+            self.step_loop(increment, pointers, counters, indices)
+        raise Unsupported("loop exceeded the modeled iteration bound")
+
     def array_position(self, expr, pointers, indices):
         base, subscript = inner(expr)
         name, extent, is_array = pointers.get(declaration_id(base), (None, 0, False))
+        if self.track_pointer_offsets:
+            require(is_array, "expected a tracked array")
+            return self.character_position(name, extent, self.scalar_value(subscript, pointers, indices))
         value = self.constant(subscript, indices)
         require(name and is_array and value is not None and 0 <= value < extent,
                 "array access needs a tracked array and an in-range index")
@@ -519,7 +995,10 @@ class Lower:
         if (kind(expr) == "UnaryOperator" and expr.get("opcode") == "*" and len(operands) == 1
                 or direct and kind(expr) == "DeclRefExpr"):
             ptr = expr if direct else operands[0]
-            name, _, is_array = pointers.get(declaration_id(ptr), (None, 0, False))
+            name, extent, is_array = pointers.get(declaration_id(ptr), (None, 0, False))
+            if self.track_pointer_offsets and is_array:
+                name, _ = self.character_position(name, extent, 0)
+                return name
             require(name and not is_array, "expected a bound scalar pointer")
         elif kind(expr) == "ArraySubscriptExpr" and len(operands) == 2:
             name, _ = self.array_position(expr, pointers, indices)
@@ -545,12 +1024,18 @@ class Lower:
         name, extent = self.string_pointer(arguments[0], pointers, pointer_type, "BitCast")
         value = literal(arguments[1], ("IntegerLiteral", "CharacterLiteral"))
         count = self.constant(arguments[2])
-        require(0 <= count <= extent and 0 <= value <= 127, "unsupported character fill")
+        name, start = self.pointer_positions.get(name, (name, 0))
+        if name in self.abstract_strings or name in self.expired_environment_storage:
+            raise ExternalInputRemainder
+        require(name != self.environment_storage and 0 <= count <= extent - start and 0 <= value <= 127,
+                "unsupported character fill")
         if count:
             self.ir.append(f"read {name}")
-            self.character_values.setdefault(name, {}).update(dict.fromkeys(range(count), value))
+            self.character_values.setdefault(name, {}).update(dict.fromkeys(range(start, start + count), value))
 
     def string_length(self, arg, pointers, pointer_type):
+        if self.track_pointer_offsets and arg.get("castKind") == "NoOp" and len(inner(arg)) == 1:
+            arg, = inner(arg)
         if (kind(arg) == "ImplicitCastExpr" and arg.get("castKind") == "ArrayToPointerDecay"
                 and len(inner(arg)) == 1 and kind(inner(arg)[0]) == "StringLiteral"):
             try:
@@ -558,12 +1043,15 @@ class Lower:
             except ValueError as exc:
                 raise Unsupported("unsupported string literal encoding") from exc
         name, extent = self.string_pointer(arg, pointers, pointer_type, "NoOp")
+        name, start = self.pointer_positions.get(name, (name, 0))
+        if name in self.abstract_strings or name in self.expired_environment_storage or name == self.abstract_environment:
+            raise ExternalInputRemainder
         known = self.character_values.get(name, {})
-        for index in range(extent):
+        for index in range(start, extent):
             require(index in known, "string prefix is not initialized")
             if known[index] == 0:
                 self.ir.append(f"read {name}")
-                return index
+                return index - start
         raise Unsupported("string has no known terminator")
 
     def duplicate_literal_array(self, arg, pointer_type):
@@ -896,6 +1384,7 @@ class Lower:
                       if kind(stmt) == "LabelStmt"}
             visited = set()
             i = 0
+            breaks_loop = False
             while i < len(children):
                 require(i not in visited, "cyclic goto is outside the supported subset")
                 visited.add(i)
@@ -911,7 +1400,11 @@ class Lower:
                                          local_pointers):
                     i += 2
                 else:
-                    self.statement(stmt, local_pointers, local_counters, indices)
+                    try:
+                        self.statement(stmt, local_pointers, local_counters, indices)
+                    except LoopBreak:
+                        breaks_loop = True
+                        break
                     i += 1
             for key in pointers:
                 pointers[key] = local_pointers[key]
@@ -925,6 +1418,8 @@ class Lower:
             for owner in reversed(tuple(self.companion_objects)):
                 if owner not in existing_companions and not self.companion_objects[owner][1]:
                     self.destroy_companion(owner, False)
+            if breaks_loop:
+                raise LoopBreak
         elif node_kind == "DeclStmt":
             require(children, "empty declaration statement")
             for decl in children:
@@ -932,7 +1427,16 @@ class Lower:
                         "unsupported local declaration")
                 decl_type = decl["type"]["qualType"]
                 initializer = inner(decl)[0] if inner(decl) else None
-                if decl_type in POINTER_TYPES or decl_type in self.record_fields.values():
+                if self.track_pointer_offsets and decl_type == "struct sockaddr_in":
+                    require(initializer is None or (
+                        kind(initializer) == "CXXConstructExpr" and not inner(initializer)
+                        and initializer.get("ctorType", {}).get("qualType") == "void () noexcept"),
+                        "unsupported IPv4 address initializer")
+                    self.socket_addresses[decl["id"]] = {}
+                elif self.track_pointer_offsets and decl_type == "FILE *":
+                    require(initializer is None, "unsupported file handle initializer")
+                    pointers[decl["id"]] = (None, None, False)
+                elif decl_type in POINTER_TYPES or decl_type in self.record_fields.values():
                     if initializer is None:
                         pointers[decl["id"]] = (None, None, False)
                     elif is_null_pointer(initializer):
@@ -1022,17 +1526,21 @@ class Lower:
                     require(decl_type in ("size_t", "int"), "unsupported local variable type")
                     counters.add(decl["id"])
                     if initializer is not None:
-                        require(decl_type == "size_t", "unsupported initialized local integer")
-                        self.integers[decl["id"]] = literal(initializer)
+                        require(decl_type == "size_t" or self.track_pointer_offsets,
+                                "unsupported initialized local integer")
+                        self.integers[decl["id"]] = (self.scalar_value(initializer, pointers, indices)
+                                                     if self.track_pointer_offsets else literal(initializer))
         elif node_kind == "BinaryOperator":
             lhs, rhs = binary(node, "=")
             if kind(lhs) == "DeclRefExpr":
                 target = declaration_id(lhs)
                 target = self.global_aliases.get(target, target)
-                if target in self.integers:
+                if target in self.integers or (self.track_pointer_offsets and target in counters):
                     require(lhs["type"]["qualType"] in ("int", "size_t"), "assignment to immutable integer")
                     call = inner(rhs)
-                    if (kind(rhs) == "CallExpr" and len(call) == 2
+                    if self.track_pointer_offsets:
+                        self.integers[target] = self.scalar_value(rhs, pointers, indices)
+                    elif (kind(rhs) == "CallExpr" and len(call) == 2
                             and self.libc.get(declaration_id(call[0])) == "strlen"):
                         self.integers[target] = self.string_length(call[1], pointers, "char *")
                     else:
@@ -1044,6 +1552,12 @@ class Lower:
                 require(target in pointers, "assignment to an untracked local")
                 if is_null_pointer(rhs):
                     pointers[target] = (None, 0, False)
+                elif self.track_pointer_offsets and kind(rhs) == "BinaryOperator" and rhs.get("opcode") in ("+", "-"):
+                    pointers[target] = self.pointer_value(rhs, pointers, indices)
+                elif (self.track_pointer_offsets and kind(rhs) == "CallExpr" and inner(rhs)
+                      and self.libc.get(declaration_id(inner(rhs)[0])) == "fopen"):
+                    require(lhs["type"]["qualType"] == "FILE *", "expected a file handle destination")
+                    pointers[target] = self.open_input_file(inner(rhs)[1:])
                 elif kind(rhs) == "CallExpr":
                     pointers[target] = self.call_pointer_helper(rhs, pointers, lhs["type"]["qualType"])
                 elif kind(rhs) == "ImplicitCastExpr" and rhs.get("castKind") == "LValueToRValue":
@@ -1064,6 +1578,10 @@ class Lower:
                     extent = literal(inner(rhs)[0]) if array else 1
                     self.allocate(pointers, target, extent, array, "new-array" if array else "new")
             else:
+                if self.track_pointer_offsets and kind(lhs) == "MemberExpr" and not lhs["type"]["qualType"].endswith(" *"):
+                    fields, field = self.socket_address_field(lhs)
+                    fields[field] = self.scalar_value(rhs, pointers, indices)
+                    return
                 if kind(lhs) == "CXXOperatorCallExpr":
                     require(len(inner(lhs)) == 3, "expected a container subscript assignment")
                     _, receiver, _ = inner(lhs)
@@ -1101,7 +1619,7 @@ class Lower:
                 self.access(lhs, pointers, indices)
                 if kind(lhs) == "ArraySubscriptExpr" and lhs["type"]["qualType"] in ("char", "wchar_t"):
                     name, index = self.array_position(lhs, pointers, indices)
-                    require(0 <= value <= 127, "unsupported character store")
+                    require(name != self.environment_storage and 0 <= value <= 127, "unsupported character store")
                     self.character_values.setdefault(name, {})[index] = value
         elif node_kind == "CXXDeleteExpr":
             require(len(children) == 1, "unsupported delete expression")
@@ -1125,8 +1643,10 @@ class Lower:
                 self.ir.append(f"free {name}")
         elif node_kind == "IfStmt":
             require(len(children) in (2, 3), "unsupported conditional")
-            cond = strip_implicit(children[0])
-            if kind(cond) == "BinaryOperator":
+            cond = children[0] if self.track_pointer_offsets else strip_implicit(children[0])
+            if self.track_pointer_offsets:
+                selected = self.offset_condition(cond, pointers, indices)
+            elif kind(cond) == "BinaryOperator":
                 operator = cond.get("opcode")
                 require(operator in ("==", "!="), "unsupported comparison")
                 left, right = binary(cond, operator)
@@ -1147,7 +1667,14 @@ class Lower:
                 selected = self.constant(cond) != 0
             if selected or len(children) == 3:
                 self.statement(children[1 if selected else 2], pointers, counters, indices)
+        elif self.track_pointer_offsets and node_kind == "BreakStmt":
+            raise LoopBreak
+        elif self.track_pointer_offsets and node_kind == "UnaryOperator":
+            self.step_loop(node, pointers, counters, indices)
         elif node_kind == "ForStmt":
+            if self.track_pointer_offsets:
+                self.bounded_loop(children, pointers, counters, indices)
+                return
             require(len(indices) < 2 and len(children) == 5 and not children[1],
                     "expected a bounded loop with at most one surrounding loop")
             target, start = binary(children[0], "=")
@@ -1163,6 +1690,12 @@ class Lower:
             require(1 <= bound <= 100 and kind(body) == "CompoundStmt", "expected a bounded loop")
             for index in range(bound):
                 self.statement(body, pointers, counters, {**indices, counter: index})
+        elif self.track_pointer_offsets and node_kind == "DoStmt":
+            require(len(children) == 2 and literal(children[1]) == 0, "expected a single-iteration do block")
+            try:
+                self.statement(children[0], pointers, counters, indices)
+            except LoopBreak:
+                pass
         elif node_kind == "WhileStmt":
             require(len(children) == 2, "unsupported while condition")
             if self.constant(children[0]):
@@ -1193,7 +1726,10 @@ class Lower:
                     if kind(stmt) == "BreakStmt":
                         break
                     body.append(stmt)
-            self.statement({"kind": "CompoundStmt", "inner": body}, pointers, counters, indices)
+            try:
+                self.statement({"kind": "CompoundStmt", "inner": body}, pointers, counters, indices)
+            except LoopBreak:
+                pass
         elif node_kind == "CXXMemberCallExpr":
             member = children[0] if children else {}
             base = inner(member)
@@ -1235,6 +1771,12 @@ class Lower:
                 require(len(children) == 2, "unexpected printer arguments")
                 arg = children[1]
                 if self.printers[callee] in ("char *", "wchar_t *"):
+                    if self.track_pointer_offsets:
+                        literal_arg = inner(arg)[0] if arg.get("castKind") == "NoOp" and len(inner(arg)) == 1 else arg
+                        if (literal_arg.get("castKind") == "ArrayToPointerDecay"
+                                and len(inner(literal_arg)) == 1
+                                and kind(inner(literal_arg)[0]) == "StringLiteral"):
+                            return
                     expr = strip_implicit(arg)
                     if kind(expr) == "MemberExpr" and len(inner(expr)) == 1:
                         owner = declaration_id(inner(expr)[0])
@@ -1263,8 +1805,50 @@ class Lower:
                         self.ir.append(f"read {name}")
                 else:
                     self.access(arg, pointers, indices)
+            elif self.track_pointer_offsets and self.libc.get(callee) == "close":
+                require(len(children) == 2, "expected one descriptor to close")
+                descriptor = self.scalar_value(children[1], pointers, indices)
+                require(descriptor in self.socket_states, "close uses an untracked socket")
+                del self.socket_states[descriptor]
+            elif (self.track_pointer_offsets and callee in self.fills and len(children) == 4
+                  and children[1].get("castKind") == "BitCast" and len(inner(children[1])) == 1
+                  and inner(children[1])[0].get("type", {}).get("qualType") == "struct sockaddr_in *"):
+                address = self.socket_address_argument(children[1])
+                require(address is not None and self.scalar_value(children[2], pointers, indices) == 0
+                        and self.scalar_value(children[3], pointers, indices) == 16,
+                        "expected a complete zero-fill of the IPv4 address")
+                address.update(dict.fromkeys(("sin_family", "sin_addr.s_addr", "sin_port"), 0))
             elif callee in self.fills:
                 self.fill(children[1:], pointers, self.fills[callee])
+            elif self.track_pointer_offsets and self.libc.get(callee) == "fclose":
+                require(len(children) == 2, "expected one file handle")
+                handle, _, _ = self.pointer_value(children[1], pointers, indices)
+                require(handle in self.open_files, "close of an untracked stream")
+                self.open_files.remove(handle)
+            elif self.track_pointer_offsets and self.libc.get(callee) == "strncat":
+                self.append_known_string(children[1:], pointers, indices)
+            elif self.track_pointer_offsets and self.libc.get(callee) in ("strcpy", "wcscpy"):
+                require(len(children) == 3, "expected a string copy")
+                name, extent, _ = self.pointer_value(children[1], pointers)
+                source = children[2]
+                if source.get("castKind") == "NoOp" and len(inner(source)) == 1:
+                    source, = inner(source)
+                require(source.get("castKind") == "ArrayToPointerDecay" and len(inner(source)) == 1
+                        and kind(inner(source)[0]) == "StringLiteral", "expected a literal string source")
+                raw = inner(source)[0]["value"]
+                if self.libc[callee] == "wcscpy":
+                    require(raw.startswith('L"'), "expected a wide string literal")
+                    raw = raw[1:]
+                try:
+                    value = json.loads(raw)
+                except ValueError as exc:
+                    raise Unsupported("unsupported string literal encoding") from exc
+                require(value.isascii() and "\0" not in value, "expected an ASCII string literal")
+                base, start = self.character_position(name, extent, 0)
+                require(base != self.environment_storage and start + len(value) < extent,
+                        "string copy needs a writable destination with enough space")
+                self.character_values.setdefault(base, {}).update(enumerate(value.encode() + b"\0", start))
+                self.ir.append(f"read {base}")
             elif self.libc.get(callee) == "free":
                 require(len(children) == 2 and children[1].get("castKind") == "BitCast"
                         and len(inner(children[1])) == 1, "expected a direct free argument")
@@ -1301,7 +1885,7 @@ def read_ast(clang, source, include_dir, *, c_mode=False):
 def declarations(ast):
     for node in inner(ast):
         if kind(node) == "LinkageSpecDecl":
-            yield from inner(node)
+            yield from declarations(node)
         else:
             yield node
 
@@ -1369,6 +1953,23 @@ def prepare_translation_unit(ast, source, source_nodes, local_declarations, pref
     functions = {n["id"]: n for n in source_nodes if kind(n) == "FunctionDecl"}
     integers.update(integer_initializers([*local_declarations, *source_nodes]))
     predicates.update(constant_functions([*local_declarations, *functions.values()]))
+    for item in declarations(ast):
+        if kind(item) != "EnumDecl" or not item.get("loc", {}).get("includedFrom"):
+            continue
+        value = -1
+        for member in inner(item):
+            if kind(member) != "EnumConstantDecl":
+                continue
+            if inner(member):
+                atom = inner(member)[0]
+                while kind(atom) == "ImplicitCastExpr" and len(inner(atom)) == 1:
+                    atom, = inner(atom)
+                raw = atom.get("value")
+                value = int(raw) if isinstance(raw, str) and re.fullmatch(r"-?\d+", raw) else None
+            elif value is not None:
+                value += 1
+            if member.get("name") in ("SOCK_STREAM", "IPPROTO_TCP") and value is not None:
+                integers[member["id"]] = value
     fills = {n["id"]: FILL_TYPES[n["name"]][1] for n in declarations(ast)
              if kind(n) == "FunctionDecl" and n.get("name") in FILL_TYPES
              and n["type"]["qualType"].removesuffix(" noexcept(true)") in {
@@ -1382,23 +1983,76 @@ def prepare_translation_unit(ast, source, source_nodes, local_declarations, pref
                   "calloc": {"void *(size_t, size_t)", "void *(unsigned long, unsigned long)"},
                   "realloc": {"void *(void *, size_t)", "void *(void *, unsigned long)"},
                   "strdup": {"char *(const char *)"},
+                  "getenv": {"char *(const char *)"},
+                  "socket": {"int (int, int, int)"},
+                  "bind": {"int (int, const struct sockaddr *, socklen_t)"},
+                  "connect": {"int (int, const struct sockaddr *, socklen_t)"},
+                  "listen": {"int (int, int)"},
+                  "accept": {"int (int, struct sockaddr *, socklen_t *)"},
+                  "recv": {"ssize_t (int, void *, size_t, int)"},
+                  "close": {"int (int)"},
+                  "inet_addr": {"in_addr_t (const char *)"},
+                  "htons": {"uint16_t (uint16_t)", "unsigned short (unsigned short)"},
+                  "strchr": {"char *(const char *, int)", "char *(char *, int)"},
+                  "wcschr": {"int *(const int *, int)", "wchar_t *(const wchar_t *, wchar_t)"},
+                  "fopen": {"FILE *(const char *, const char *)"},
+                  "fclose": {"int (FILE *)"},
+                  "fgets": {"char *(char *, int, FILE *)"},
+                  "fgetws": {"wchar_t *(wchar_t *, int, __FILE *)",
+                             "wchar_t *(wchar_t *, int, FILE *)",
+                             "int *(int *, int, __FILE *)"},
+                  "strncat": {"char *(char *__restrict, const char *__restrict, size_t)",
+                              "char *(char *restrict, const char *restrict, unsigned long)",
+                              "char *(char *, const char *, unsigned long)"},
                   "wcsdup": {"wchar_t *(const wchar_t *)"},
                   "free": {"void (void *)"},
                   "strlen": {"size_t (const char *)", "unsigned long (const char *)"},
+                  "wcslen": {"size_t (const wchar_t *)", "unsigned long (const wchar_t *)", "unsigned long (const int *)"},
+                  "wcscpy": {"wchar_t *(wchar_t *__restrict, const wchar_t *__restrict)",
+                             "wchar_t *(wchar_t *, const wchar_t *)",
+                             "wchar_t *(wchar_t *restrict, const wchar_t *restrict)"},
                   "strcpy": {"char *(char *__restrict, const char *__restrict)",
                              "char *(char *, const char *)"},
                   "exit": {"void (int) __attribute__((noreturn))"}}
+    def trusted_libc_declaration(node):
+        attributes = {kind(child) for child in inner(node)}
+        if "BuiltinAttr" in attributes:
+            return True
+        name = node["name"]
+        if node.get("mangledName") != name:
+            return False
+        origin = node["loc"]["includedFrom"].get("file")
+        trusted_origin = origin in trusted_include_origins | {class_header}
+        if name == "getenv":
+            # libstdc++ can supply this declaration via its system cstdlib.
+            if origin and Path(origin).name == "cstdlib":
+                trusted_origin |= Path(origin).resolve().is_relative_to("/usr/include/c++")
+            return trusted_origin and "NonNullAttr" in attributes
+        if origin and name in ("fopen", "fclose", "fgets", "fgetws"):
+            header = Path(origin)
+            trusted_origin |= header.name in ("cstdio", "cwchar") and header.resolve().is_relative_to("/usr/include/c++")
+        return trusted_origin and (name in ("wcslen", "wcscpy", "fopen", "fclose", "fgets", "fgetws", "socket", "bind",
+                                           "connect", "listen", "accept", "recv", "close", "inet_addr", "htons", "strchr", "wcschr")
+                                   or (name in ("strdup", "wcsdup") and "RestrictAttr" in attributes))
+
     libc = {n["name"]: n["id"] for n in declarations(ast)
             if kind(n) == "FunctionDecl" and n.get("name") in libc_types
-            and n["type"]["qualType"].removesuffix(" noexcept(true)") in libc_types[n["name"]]
+            and (n["type"]["qualType"].removesuffix(" noexcept(true)") in libc_types[n["name"]]
+                 or (n["name"] in ("fopen", "fgets", "fgetws", "accept") and
+                     re.sub(r" ?(?:__)?restrict(?=[,)])", "", n["type"]["qualType"].removesuffix(" noexcept(true)"))
+                     in libc_types[n["name"]]))
             and n.get("loc", {}).get("includedFrom")
-            and (any(kind(c) == "BuiltinAttr" for c in inner(n))
-                 or (n["name"] in ("strdup", "wcsdup") and n.get("mangledName") == n["name"]
-                     and n["loc"]["includedFrom"].get("file") in trusted_include_origins | {class_header}
-                     and any(kind(c) == "RestrictAttr" for c in inner(n))))}
+            and trusted_libc_declaration(n)}
     for node in declarations(ast):
         if node.get("name") in libc and any(kind(c) == "CompoundStmt" for c in inner(node)):
             libc.pop(node["name"])
+    stdin = next((n["id"] for n in declarations(ast)
+                  if kind(n) == "VarDecl" and n.get("name") == n.get("mangledName") == "stdin"
+                  and n["type"]["qualType"] == "FILE *" and n.get("storageClass") == "extern"
+                  and n.get("loc", {}).get("includedFrom", {}).get("file") in
+                  trusted_include_origins | {class_header}), None)
+    if stdin is not None:
+        libc["stdin"] = stdin
     owner_records = {n["name"]: n for n in source_nodes
                      if kind(n) == "CXXRecordDecl" and n.get("completeDefinition")
                      and n.get("name")
@@ -1449,7 +2103,7 @@ def prepare_translation_unit(ast, source, source_nodes, local_declarations, pref
     }, owner_records, globals_by_id, pointer_record_fields, classes, methods, record_pointer_aliases, random_predicate
 
 
-def lower_program(units, entry, *, track_allocation_family=False):
+def lower_program(units, entry, *, track_allocation_family=False, track_pointer_offsets=False):
     """Lower the selected entry and serialize its modeled paths."""
     (functions, printer_names, integers, predicates, record_fields, fills, libc,
      owner_records, globals_by_id, pointer_record_fields, companion_records, companion_methods, record_pointer_aliases) = (
@@ -1488,7 +2142,8 @@ def lower_program(units, entry, *, track_allocation_family=False):
     while pending:
         choices = pending.pop()
         analysis = Lower(functions, printer_names, dict(integers), predicates, record_fields, fills, libc)
-        analysis.track_allocation_family = track_allocation_family
+        analysis.track_allocation_family = track_allocation_family or track_pointer_offsets
+        analysis.track_pointer_offsets = track_pointer_offsets
         analysis.owner_records = owner_records
         analysis.record_pointer_aliases = record_pointer_aliases
         analysis.global_pointers = dict(global_pointers)
@@ -1503,6 +2158,8 @@ def lower_program(units, entry, *, track_allocation_family=False):
         except BranchChoiceNeeded:
             require(len(paths) + len(pending) + 2 <= MAX_PATHS, "runtime branch path limit exceeded")
             pending.extend((choices + (False,), choices + (True,)))
+        except ExternalInputRemainder:
+            paths.append((*analysis.ir, "unsupported external-input"))
         except OwnerLifetimeFault:
             paths.append(tuple(analysis.ir))
         else:

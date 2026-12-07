@@ -349,58 +349,79 @@ inductive AllocationUnknown where
 
 inductive AllocationError where
   | mismatch
+  | interiorRelease
   | doubleFree
   | invalidBaseDelete
   | unknown (reason : AllocationUnknown)
   deriving DecidableEq, Repr
 
-def AllocationError.verdict : AllocationError → Verdict
-  | .mismatch => .fail
+def AllocationError.verdict (checkOffset : Bool := false) : AllocationError → Verdict
+  | .mismatch => if checkOffset then .unknown else .fail
+  | .interiorRelease => if checkOffset then .fail else .unknown
   | .doubleFree | .invalidBaseDelete | .unknown _ => .unknown
 
 inductive AllocationInstr where
   | alloc (dst : String) (family : AllocationFamily)
   | release (ptr : String) (required : AllocationFamily)
+  | offset (dst src : String) (delta : Int)
   | base (instr : Instr)
   | blocked (reason : AllocationError)
 
 structure AllocationState where
   lifetime : State := initial
   families : Nat → Option AllocationFamily := fun _ => none
+  offsets : String → Int := fun _ => 0
+
+def AllocationState.setOffset (s : AllocationState) (dst : String) (offset : Int) :
+    AllocationState :=
+  { s with offsets := fun ptr => if ptr == dst then offset else s.offsets ptr }
 
 def AllocationState.allocate (s : AllocationState) (dst : String) (family : AllocationFamily) :
     AllocationState :=
-  { lifetime := QtSafeCoder.allocate s.lifetime dst
+  { s.setOffset dst 0 with
+    lifetime := QtSafeCoder.allocate s.lifetime dst
     families := fun obj => if obj = s.lifetime.next then some family else s.families obj }
 
 def allocationStep (s : AllocationState) : AllocationInstr → Except AllocationError AllocationState
   | .alloc dst family => .ok (s.allocate dst family)
+  | .offset dst src delta => do
+    let some obj := s.lifetime.env src | .error (.unknown .unresolvedLifetime)
+    if !s.lifetime.live obj then throw (.unknown .unresolvedLifetime)
+    return { s.setOffset dst (s.offsets src + delta) with lifetime := bind s.lifetime dst obj }
   | .release ptr required => do
     let some obj := s.lifetime.env ptr | .error (.unknown .unboundRelease)
     if !s.lifetime.live obj then throw .doubleFree
     let some family := s.families obj | .error (.unknown .unknownFamily)
-    if family = required then .ok { s with lifetime := destroy s.lifetime obj }
+    if s.offsets ptr ≠ 0 then .error .interiorRelease
+    else if family = required then .ok { s with lifetime := destroy s.lifetime obj }
     else .error .mismatch
   | .base instr =>
     match instr with
     | .alloc _ | .alias _ _ | .read _ =>
       match checkStep s.lifetime instr with
-      | .ok next => .ok { s with lifetime := next }
+      | .ok next =>
+        let updated := match instr with
+          | .alloc dst => s.setOffset dst 0
+          | .alias dst src => s.setOffset dst (s.offsets src)
+          | _ => s
+        .ok { updated with lifetime := next }
       | .error _ => .error (.unknown .unresolvedLifetime)
     | _ => .error (.unknown .unsupportedInstr)
   | .blocked reason => .error reason
 
-def checkAllocationFrom (s : AllocationState) : List AllocationInstr → Verdict
+def checkAllocationFrom (s : AllocationState) (path : List AllocationInstr)
+    (checkOffset : Bool := false) : Verdict :=
+  match path with
   | [] => .pass
   | instr :: rest =>
     match allocationStep s instr with
-    | .ok next => checkAllocationFrom next rest
-    | .error error => error.verdict
+    | .ok next => checkAllocationFrom next rest checkOffset
+    | .error error => error.verdict checkOffset
 
 /-- A release of a live object through an incompatible API after a successful prefix. -/
 inductive ReachesAllocationMismatch : AllocationState → List AllocationInstr → Prop where
   | here : s.lifetime.env ptr = some obj → s.lifetime.live obj = true →
-      s.families obj = some family → family ≠ required →
+      s.families obj = some family → s.offsets ptr = 0 → family ≠ required →
       ReachesAllocationMismatch s (.release ptr required :: rest)
   | later : allocationStep s instr = .ok next → ReachesAllocationMismatch next rest →
       ReachesAllocationMismatch s (instr :: rest)
@@ -408,12 +429,26 @@ inductive ReachesAllocationMismatch : AllocationState → List AllocationInstr �
 theorem checkAllocationFrom_rejects (fault : ReachesAllocationMismatch s path) :
     checkAllocationFrom s path = .fail := by
   induction fault with
-  | here bound live family mismatch =>
-    simp [checkAllocationFrom, allocationStep, AllocationError.verdict, bound, live, family, mismatch]
+  | here bound live family offset mismatch =>
+    simp [checkAllocationFrom, allocationStep, AllocationError.verdict, bound, live, family, offset, mismatch]
   | later step _ ih => simpa [checkAllocationFrom, step] using ih
 
-def checkAllocationPaths (paths : List (List AllocationInstr)) : Verdict :=
-  let results := paths.map (checkAllocationFrom {})
+inductive ReachesInteriorRelease : AllocationState → List AllocationInstr → Prop where
+  | here : s.lifetime.env ptr = some obj → s.lifetime.live obj = true →
+      s.families obj = some family → s.offsets ptr ≠ 0 →
+      ReachesInteriorRelease s (.release ptr required :: rest)
+  | later : allocationStep s instr = .ok next → ReachesInteriorRelease next rest →
+      ReachesInteriorRelease s (instr :: rest)
+
+theorem checkInteriorRelease_rejects (fault : ReachesInteriorRelease s path) :
+    checkAllocationFrom s path true = .fail := by
+  induction fault with
+  | here bound live family offset =>
+    simp [checkAllocationFrom, allocationStep, AllocationError.verdict, bound, live, family, offset]
+  | later step _ ih => simpa [checkAllocationFrom, step] using ih
+
+def checkAllocationPaths (paths : List (List AllocationInstr)) (checkOffset : Bool := false) : Verdict :=
+  let results := paths.map fun path => checkAllocationFrom {} path checkOffset
   if results.contains .fail then .fail
   else if !results.isEmpty && results.all (· == .pass) then .pass
   else .unknown
