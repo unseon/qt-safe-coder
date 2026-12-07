@@ -4,11 +4,31 @@
 
 An independent open-source research project exploring formally verified static analysis and AI-assisted code generation for C++ and Qt, powered by Lean 4.
 
+## Phase 0 — verified use-after-free checker
+
+The Lean 4 checker analyzes straight-line lifetime IR with allocation, pointer aliasing, free, and read. Lean checks a soundness theorem with no axiom dependencies. When the checker returns PASS, no use-after-free is reachable in the defined IR semantics.
+
+| Example | Lifetime operation | Result |
+| --- | --- | --- |
+| [Safe](examples/safe.ir) | Read through an alias before freeing the object | PASS (0) |
+| [Unsafe](examples/unsafe.ir) | Read through an alias after freeing the object | FAIL (1) |
+| [Unsupported](examples/unknown.ir) | Encounter an unsupported operation | UNKNOWN (2) |
+
+Verified on Windows x64 with Lean 4.19.0. The native executable produced all three expected results, and the Lean tests and axiom audit passed.
+
+```sh
+lake build
+lake env lean Tests.lean
+lake exe qt-safe-coder examples/safe.ir
+```
+
+The examples include C++ counterparts paired with hand-written IR. The theorem applies to the typed IR. Clang-to-IR translation and C++ and Qt integration remain future work. See [Phase 0 details](PHASE0.md) for the model, assumptions, and full verification commands.
+
 ## Vision
 
 Combine AI-assisted development with mathematically grounded safety checks, while preserving the existing C++ compiler, SDK, and application runtime.
 
-## Core architecture
+## Target architecture
 
 Lean is the core safety engine. The goal is to implement executable analysis functions in Lean and prove their soundness against an explicitly defined program semantics. The same functions are then compiled and executed as the analysis engine.
 
@@ -31,31 +51,11 @@ A PASS result is intended to guarantee the specified safety property under the s
 
 ## Research roadmap
 
-1. **C++ core:** Start with a restricted subset of C++ and use-after-free detection. Define operational semantics, implement an executable checker, and prove its soundness.
+1. **C++ core:** Build on the verified lifetime IR and investigate translation from a restricted subset of C++.
 2. **STL:** Extend the model to smart pointers, containers, and iterator lifetimes.
 3. **Qt:** Model QObject ownership, deferred destruction, signal-slot connections, callbacks, and thread affinity.
 4. **Extended safety:** Investigate spatial memory safety, resource management, concurrency, and numerical safety.
 5. **AI-assisted development:** Integrate deterministic analysis feedback into code generation, correction, and review workflows.
-
-## Initial proof of concept
-
-The first milestone is to analyze examples such as:
-
-```cpp
-int main()
-{
-    int* p = new int(42);
-    int* q = p;
-    delete p;
-    return *q; // Use-after-free
-}
-```
-
-The research will establish a minimal Safety IR, a Lean-based checker, a soundness theorem, and a Clang-based translation path, supported by positive and negative tests.
-
-## Status
-
-Experimental research. The architecture and roadmap describe intended work, not implemented or proven capabilities. No production safety guarantees are claimed.
 
 ## References
 
