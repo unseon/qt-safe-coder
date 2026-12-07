@@ -8,6 +8,41 @@ An independent open-source research project exploring formally verified static a
 
 The Lean 4 checker analyzes straight-line lifetime IR with allocation, pointer aliasing, free, and read. Lean checks a soundness theorem with no axiom dependencies. When the checker returns PASS, no use-after-free is reachable in the defined IR semantics.
 
+### Worked example — from C++ to IR
+
+In [`safe.cpp`](examples/safe.cpp), `p` and `q` point to the same object. The program reads through `q` while the object is still live, then deletes it through `p`.
+
+```cpp
+int main()
+{
+    int* p = new int(42);
+    int* q = p;
+    int value = *q;
+    delete p;
+    return value;
+}
+```
+
+The hand-written [`safe.ir`](examples/safe.ir) preserves the order of the four lifetime operations.
+
+```text
+alloc p
+alias q p
+read q
+free p
+```
+
+| C++ statement | IR | What the checker tracks |
+| --- | --- | --- |
+| `int* p = new int(42);` | `alloc p` | Bind `p` to a fresh live object. |
+| `int* q = p;` | `alias q p` | Bind `q` to the same object as `p`. |
+| `int value = *q;` | `read q` | Check that the object reached through `q` is live. |
+| `delete p;` | `free p` | Mark the shared object dead. |
+
+The IR tracks object identity and liveness. The integer value `42`, the local `value`, and the return statement are outside this model. Running `lake exe qt-safe-coder examples/safe.ir` prints `PASS` and exits with code `0`. Moving the read after the delete creates the [unsafe example](examples/unsafe.cpp), whose [IR](examples/unsafe.ir) returns `FAIL`.
+
+### Build and test results
+
 | Example | Lifetime operation | Result |
 | --- | --- | --- |
 | [Safe](examples/safe.ir) | Read through an alias before freeing the object | PASS (0) |
