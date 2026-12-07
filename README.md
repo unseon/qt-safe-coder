@@ -61,7 +61,7 @@ The examples include C++ counterparts paired with hand-written reference IR. See
 
 ### Experimental Clang frontend
 
-[`Translate-Cpp.ps1`](Translate-Cpp.ps1) reads Clang's JSON AST and emits IR for a single straight-line `int main()`. It supports local `int*` allocations using scalar `new int(<literal>)`, pointer aliases, reads through those pointers, scalar `delete`, and a final return. It rejects preprocessing, unsupported AST shapes, and Clang syntax errors by emitting a single `unsupported` instruction and exiting with code 2. For example, branches, arrays, and arbitrary function calls fall outside this subset.
+[`Translate-Cpp.ps1`](Translate-Cpp.ps1) reads Clang's JSON AST and emits lifetime IR from one `main` function. It supports local `int*` allocations using scalar `new int(<literal>)`, pointer aliases, reads through those pointers, scalar `delete`, and a final return. It rejects preprocessing, unsupported AST shapes, and Clang syntax errors by emitting a single `unsupported` instruction and exiting with code 2. Arrays and arbitrary function calls fall outside this subset.
 
 With Clang and the pinned Lean toolchain on PATH, run in PowerShell:
 
@@ -72,6 +72,20 @@ lake exe qt-safe-coder translated.ir
 ```
 
 On Windows x64 with Clang 15.0.1, the frontend emitted the existing fixture IR for both C++ examples. The Lean checker returned PASS (0) for the safe one and FAIL (1) for the unsafe one. The frontend is an experimental C++-to-IR translation. The machine-checked theorem covers the resulting typed IR.
+
+#### One branch, two paths
+
+[`conditional-free.cpp`](examples/conditional-free.cpp) uses a single `if (argc > 1) delete p;` before reading through the alias `q`. The supported branch form is one comparison of the first argument of `main` with an integer literal using `>`, followed by a scalar delete and no `else`.
+
+The frontend emits both paths as straight-line IR, separated by a line containing `---`. One path skips the delete and passes. The other executes the delete and fails at the same source read. Lean checks each path from its own initial state and returns FAIL for the whole file. PASS requires a nonempty list whose paths all pass. The theorem `checkPaths_sound` rules out UAF for every supplied path when the combined verdict is PASS. Path coverage of the original C++ is outside that theorem.
+
+```powershell
+pwsh -NoProfile -File ./Translate-Cpp.ps1 examples/conditional-free.cpp |
+    Set-Content -Encoding ascii translated.paths.ir
+lake exe qt-safe-coder --paths translated.paths.ir
+```
+
+Verified on Windows x64 with Clang 15.0.1 and Lean 4.19.0. The frontend output matched [the two-path fixture](examples/conditional-free.paths.ir). The individual paths returned PASS (0) and FAIL (1), and the combined result was FAIL (1).
 
 ## Vision
 
