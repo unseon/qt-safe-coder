@@ -26,6 +26,20 @@ bash tests/cpp-verdicts.sh
 
 The checker reports `PASS` (0), `FAIL` (1), or `UNKNOWN` (2). See the Phase 0 guide for what these verdicts guarantee.
 
+### Explain a verdict
+
+Use `--explain` on a straight-line IR file to see where the check failed and,
+for use-after-free, where the object's lifetime ended.
+
+```sh
+lake exe qt-safe-coder --explain examples/unsafe.ir
+```
+
+This prints `FAIL` to stdout, reports the access at IR line 4 and the free at
+IR line 3 on stderr, and exits with code 1. To report Qt C++ file and line
+numbers, generate the IR with `-SourceLocations`. See the
+[frontend example](docs/clang-frontend.md#explain-a-verdict).
+
 ## Documentation
 
 - [Phase 0](docs/phase-0.md) covers the IR, soundness proof, C++ translation assumptions, and research roadmap.

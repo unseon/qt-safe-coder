@@ -8,20 +8,24 @@ default checker set and the same Qt include paths as the Qt Safe Coder frontend.
 
 ## Observed results
 
+🟢 Matches the expected UAF outcome · 🔴 Missed an expected UAF · ⚪ Excluded from scoring.
+
+Dead-store and leak warnings are recorded separately from UAF. For Qt Safe Coder, `FAIL (1)` is a match when the fixture contains a UAF.
+
 | Input | Expected UAF | Clang Static Analyzer | Qt Safe Coder |
 | --- | --- | --- | --- |
-| `safe.cpp` | No | No warning | `PASS (0)` |
-| `unsafe.cpp` | Yes | UAF | `FAIL (1)` |
-| `unique-ptr-safe.cpp` | No | No warning | `PASS (0)` |
-| `unique-ptr-unsafe.cpp` | Yes | UAF | `FAIL (1)` |
-| `unique-ptr-scope-safe.cpp` | No | Dead store | `PASS (0)` |
-| `unique-ptr-scope-unsafe.cpp` | Yes | UAF and dead store | `FAIL (1)` |
-| `qobject-detach.cpp` | No | Potential leak | `PASS (0)` |
-| `qobject-parent-safe.cpp` | No | Potential leak | `PASS (0)` |
-| `qobject-parent-unsafe.cpp` | Yes | Potential leak | `FAIL (1)` |
-| `qobject-reparent-safe.cpp` | No | Potential leak | `PASS (0)` |
-| `qobject-reparent-unsafe.cpp` | Yes | Potential leak | `FAIL (1)` |
-| `qobject-deferred.cpp` | Out-of-scope probe | No warning | `UNKNOWN (2)` |
+| `safe.cpp` | No | 🟢 No warning | 🟢 `PASS (0)` |
+| `unsafe.cpp` | Yes | 🟢 UAF | 🟢 `FAIL (1)` |
+| `unique-ptr-safe.cpp` | No | 🟢 No warning | 🟢 `PASS (0)` |
+| `unique-ptr-unsafe.cpp` | Yes | 🟢 UAF | 🟢 `FAIL (1)` |
+| `unique-ptr-scope-safe.cpp` | No | 🟢 Dead store | 🟢 `PASS (0)` |
+| `unique-ptr-scope-unsafe.cpp` | Yes | 🟢 UAF and dead store | 🟢 `FAIL (1)` |
+| `qobject-detach.cpp` | No | 🟢 Potential leak | 🟢 `PASS (0)` |
+| `qobject-parent-safe.cpp` | No | 🟢 Potential leak | 🟢 `PASS (0)` |
+| `qobject-parent-unsafe.cpp` | Yes | 🔴 UAF missed (potential leak warning) | 🟢 `FAIL (1)` |
+| `qobject-reparent-safe.cpp` | No | 🟢 Potential leak | 🟢 `PASS (0)` |
+| `qobject-reparent-unsafe.cpp` | Yes | 🔴 UAF missed (potential leak warning) | 🟢 `FAIL (1)` |
+| `qobject-deferred.cpp` | Out-of-scope probe | ⚪ No warning | ⚪ `UNKNOWN (2)` |
 
 Qt Safe Coder detected 5 of the 5 labeled UAF fixtures. Clang detected 3 of 5,
 with the two misses involving Qt parent ownership. Neither tool reported UAF
