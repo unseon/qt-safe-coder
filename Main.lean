@@ -47,6 +47,7 @@ def parseAllocationLine (line : String) : Option AllocationInstr :=
   match lineWords code with
   | ["alloc-family", dst, family] =>
     some ((parseAllocationFamily family).map (.alloc dst) |>.getD (.base .unsupported))
+  | ["overapproximate"] => some .overapproximate
   | ["offset", dst, src, delta] =>
     some ((delta.toInt?).map (.offset dst src) |>.getD (.base .unsupported))
   | ["unsupported", "nonvirtual-base-delete"] => some (.blocked .invalidBaseDelete)
@@ -60,6 +61,7 @@ def describeAllocationUnknown : AllocationUnknown → String
   | .unsupportedInstr => "U004 instruction is outside the allocation-family model"
   | .unresolvedLifetime => "U005 read or alias has no valid lifetime transition"
   | .emptyPath => "U007 IR path contains no instructions"
+  | .unconfirmedFinding => "U008 potential defect on a path whose feasibility has not been established"
 
 def allocationDiagnostic (s : AllocationState) (checkOffset : Bool) : List (Nat × AllocationInstr) →
     Option (Nat × String)

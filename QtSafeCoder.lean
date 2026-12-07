@@ -345,6 +345,7 @@ inductive AllocationUnknown where
   | unsupportedInstr
   | unresolvedLifetime
   | emptyPath
+  | unconfirmedFinding
   deriving DecidableEq, Repr
 
 inductive AllocationError where
@@ -366,11 +367,13 @@ inductive AllocationInstr where
   | offset (dst src : String) (delta : Int)
   | base (instr : Instr)
   | blocked (reason : AllocationError)
+  | overapproximate
 
 structure AllocationState where
   lifetime : State := initial
   families : Nat → Option AllocationFamily := fun _ => none
   offsets : String → Int := fun _ => 0
+  overapproximated : Bool := false
 
 def AllocationState.setOffset (s : AllocationState) (dst : String) (offset : Int) :
     AllocationState :=
@@ -382,6 +385,9 @@ def AllocationState.allocate (s : AllocationState) (dst : String) (family : Allo
     lifetime := QtSafeCoder.allocate s.lifetime dst
     families := fun obj => if obj = s.lifetime.next then some family else s.families obj }
 
+def AllocationState.finding (s : AllocationState) (error : AllocationError) : AllocationError :=
+  if s.overapproximated then .unknown .unconfirmedFinding else error
+
 def allocationStep (s : AllocationState) : AllocationInstr → Except AllocationError AllocationState
   | .alloc dst family => .ok (s.allocate dst family)
   | .offset dst src delta => do
@@ -390,11 +396,11 @@ def allocationStep (s : AllocationState) : AllocationInstr → Except Allocation
     return { s.setOffset dst (s.offsets src + delta) with lifetime := bind s.lifetime dst obj }
   | .release ptr required => do
     let some obj := s.lifetime.env ptr | .error (.unknown .unboundRelease)
-    if !s.lifetime.live obj then throw .doubleFree
+    if !s.lifetime.live obj then throw (s.finding .doubleFree)
     let some family := s.families obj | .error (.unknown .unknownFamily)
-    if s.offsets ptr ≠ 0 then .error .interiorRelease
+    if s.offsets ptr ≠ 0 then .error (s.finding .interiorRelease)
     else if family = required then .ok { s with lifetime := destroy s.lifetime obj }
-    else .error .mismatch
+    else .error (s.finding .mismatch)
   | .base instr =>
     match instr with
     | .alloc _ | .alias _ _ | .read _ =>
@@ -407,7 +413,9 @@ def allocationStep (s : AllocationState) : AllocationInstr → Except Allocation
         .ok { updated with lifetime := next }
       | .error _ => .error (.unknown .unresolvedLifetime)
     | _ => .error (.unknown .unsupportedInstr)
-  | .blocked reason => .error reason
+  | .blocked (.unknown reason) => .error (.unknown reason)
+  | .blocked reason => .error (s.finding reason)
+  | .overapproximate => .ok { s with overapproximated := true }
 
 def checkAllocationFrom (s : AllocationState) (path : List AllocationInstr)
     (checkOffset : Bool := false) : Verdict :=
@@ -422,6 +430,7 @@ def checkAllocationFrom (s : AllocationState) (path : List AllocationInstr)
 inductive ReachesAllocationMismatch : AllocationState → List AllocationInstr → Prop where
   | here : s.lifetime.env ptr = some obj → s.lifetime.live obj = true →
       s.families obj = some family → s.offsets ptr = 0 → family ≠ required →
+      s.overapproximated = false →
       ReachesAllocationMismatch s (.release ptr required :: rest)
   | later : allocationStep s instr = .ok next → ReachesAllocationMismatch next rest →
       ReachesAllocationMismatch s (instr :: rest)
@@ -429,8 +438,9 @@ inductive ReachesAllocationMismatch : AllocationState → List AllocationInstr �
 theorem checkAllocationFrom_rejects (fault : ReachesAllocationMismatch s path) :
     checkAllocationFrom s path = .fail := by
   induction fault with
-  | here bound live family offset mismatch =>
-    simp [checkAllocationFrom, allocationStep, AllocationError.verdict, bound, live, family, offset, mismatch]
+  | here bound live family offset mismatch precise =>
+    simp [checkAllocationFrom, allocationStep, AllocationError.verdict, AllocationState.finding,
+      bound, live, family, offset, mismatch, precise]
   | later step _ ih => simpa [checkAllocationFrom, step] using ih
 
 inductive ReachesInteriorRelease : AllocationState → List AllocationInstr → Prop where
@@ -441,10 +451,13 @@ inductive ReachesInteriorRelease : AllocationState → List AllocationInstr → 
       ReachesInteriorRelease s (instr :: rest)
 
 theorem checkInteriorRelease_rejects (fault : ReachesInteriorRelease s path) :
-    checkAllocationFrom s path true = .fail := by
+    checkAllocationFrom s path true ≠ .pass := by
   induction fault with
   | here bound live family offset =>
-    simp [checkAllocationFrom, allocationStep, AllocationError.verdict, bound, live, family, offset]
+    rename_i obj allocation state ptr required rest
+    cases precision : state.overapproximated <;>
+      simp [checkAllocationFrom, allocationStep, AllocationError.verdict, AllocationState.finding,
+        bound, live, family, offset, precision]
   | later step _ ih => simpa [checkAllocationFrom, step] using ih
 
 def checkAllocationPaths (paths : List (List AllocationInstr)) (checkOffset : Bool := false) : Verdict :=

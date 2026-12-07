@@ -178,3 +178,14 @@ example : checkAllocationPaths
     [[.alloc "p" .malloc, .offset "q" "p" 1, .release "q" .malloc]] = .unknown := rfl
 
 #print axioms QtSafeCoder.checkInteriorRelease_rejects
+
+example : checkAllocationPaths
+    [[.alloc "p" .malloc, .overapproximate, .offset "q" "p" 1, .release "q" .malloc]] true =
+      .unknown := rfl
+
+example : checkAllocationPaths
+    [[.alloc "p" .malloc, .overapproximate, .release "p" .malloc]] true = .pass := rfl
+
+example : checkAllocationPaths
+    [[.alloc "p" .malloc, .offset "q" "p" 1, .release "q" .malloc, .overapproximate]] true =
+      .fail := rfl

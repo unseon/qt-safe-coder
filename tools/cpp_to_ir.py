@@ -159,6 +159,8 @@ class Lower:
         self.environment_storage = None
         self.abstract_environment = None
         self.abstract_strings = {}
+        self.abstract_lengths = {}
+        self.failed_line_inputs = {}
         self.line_input_seen = False
         self.file_open_seen = False
         self.open_files = set()
@@ -650,7 +652,7 @@ class Lower:
         path, mode = literals
         require(path and "\0" not in path and mode in ("r", "rb"), "unsupported input file mode or path")
         if self.file_open_seen:
-            raise ExternalInputRemainder
+            self.ir.append("overapproximate")
         self.file_open_seen = True
         if not self.input_choice():
             return None, 0, False
@@ -671,15 +673,116 @@ class Lower:
         base, start = self.character_position(name, extent, 0)
         require(array and base != self.environment_storage and 2 <= count <= extent - start,
                 "line input needs a writable buffer and an in-range count")
-        if self.line_input_seen:
-            raise ExternalInputRemainder
+        repeated = self.line_input_seen
+        if repeated:
+            self.ir.append("overapproximate")
         self.line_input_seen = True
+        known = self.character_values.setdefault(base, {})
         if not self.input_choice():
+            # EOF may leave the buffer intact. On a read error the
+            # destination can be indeterminate until the caller repairs it.
+            self.failed_line_inputs[base] = start
+            self.character_values[base] = {index: value for index, value in known.items() if index < start}
+            self.ir.append(f"read {base}")
             return False
-        if not self.input_choice():
+        if not repeated and self.input_choice():
+            # A single-line stream containing ASCII A and EOF is a feasible witness.
+            known.update({start: ord("A"), start + 1: 0})
+        else:
+            require(all(index in known and known[index] != 0 for index in range(start)),
+                    "line input needs a known initialized prefix")
+            self.abstract_strings[base] = start + count - 1
+            self.character_values.pop(base, None)
+        self.ir.append(f"read {base}")
+        return True
+
+    def abstract_string_length(self, expr, pointers):
+        node = strip_implicit(expr)
+        if kind(node) != "CallExpr" or len(inner(node)) != 2:
+            return None
+        callee, arg = inner(node)
+        routine = self.libc.get(declaration_id(callee))
+        if routine not in ("strlen", "wcslen"):
+            return None
+        name, _ = self.string_pointer(arg, pointers, "char *" if routine == "strlen" else "wchar_t *", "NoOp")
+        base, offset = self.pointer_positions.get(name, (name, 0))
+        return base if offset == 0 and base in self.abstract_strings else None
+
+    def set_offset_integer(self, target, expr, pointers, indices):
+        abstract = self.abstract_string_length(expr, pointers) if self.abstract_strings else None
+        if abstract is None:
+            value = self.scalar_value(expr, pointers, indices)
+            self.abstract_lengths.pop(target, None)
+            self.integers[target] = value
+        else:
+            self.integers.pop(target, None)
+            self.abstract_lengths[target] = abstract
+            self.ir.append(f"read {abstract}")
+
+    def summarize_trim_newline(self, children, pointers):
+        if len(children) != 2 or not self.abstract_lengths:
+            return False
+        test, body = children
+        test = strip_implicit(test)
+        if test.get("opcode") != "&&":
+            return False
+        positive, condition = map(strip_implicit, inner(test))
+        if positive.get("opcode") != ">":
+            return False
+        length, zero = map(strip_implicit, inner(positive))
+        if kind(length) != "DeclRefExpr":
+            return False
+        ident = declaration_id(length)
+        base = self.abstract_lengths.get(ident)
+        if base is None:
+            return False
+
+        def last_character(expr):
+            expr = strip_implicit(expr)
+            require(kind(expr) == "ArraySubscriptExpr" and len(inner(expr)) == 2,
+                    "expected a bounded final-character access")
+            array, index = inner(expr)
+            count, one = binary(strip_implicit(index), "-")
+            require(declaration_id(count) == ident and literal(one) == 1,
+                    "expected the character before the terminator")
+            name, _, _ = self.pointer_value(array, pointers)
+            require(name == base and name in self.abstract_strings,
+                    "expected the same abstract line buffer")
+
+        try:
+            require(literal(zero) == 0, "expected a positive length check")
+            element, newline = binary(condition, "==")
+            last_character(element)
+            require(literal(newline, ("IntegerLiteral", "CharacterLiteral")) == 10,
+                    "expected a newline comparison")
+            statements = inner(body) if kind(body) == "CompoundStmt" else [body]
+            require(len(statements) == 1, "unexpected effect in newline trimming")
+            lhs, rhs = binary(statements[0], "=")
+            last_character(lhs)
+            require(literal(rhs, ("IntegerLiteral", "CharacterLiteral")) == 0,
+                    "expected to replace the newline with a terminator")
+        except Unsupported as exc:
+            raise ExternalInputRemainder from exc
+        # Both paths preserve the buffer's maximum length and pointer.
+        self.ir.append(f"read {base}")
+        self.abstract_lengths = {key: value for key, value in self.abstract_lengths.items() if value != base}
+        return True
+
+    def restore_failed_line(self, lhs, rhs, pointers, indices):
+        if not self.failed_line_inputs or kind(lhs) != "ArraySubscriptExpr" or len(inner(lhs)) != 2:
+            return False
+        array, subscript = inner(lhs)
+        name, extent, _ = self.pointer_value(array, pointers, indices)
+        base, offset = self.pointer_positions.get(name, (name, 0))
+        if base not in self.failed_line_inputs:
+            return False
+        position = offset + self.scalar_value(subscript, pointers, indices)
+        if position != self.failed_line_inputs[base] or not 0 <= position < extent:
             raise ExternalInputRemainder
-        # A single-line stream containing ASCII A and EOF is a feasible witness.
-        self.character_values.setdefault(base, {}).update({start: ord("A"), start + 1: 0})
+        if literal(rhs, ("IntegerLiteral", "CharacterLiteral")) != 0:
+            raise ExternalInputRemainder
+        self.character_values.setdefault(base, {})[position] = 0
+        del self.failed_line_inputs[base]
         self.ir.append(f"read {base}")
         return True
 
@@ -822,7 +925,7 @@ class Lower:
 
     def character_position(self, name, extent, subscript):
         base, position = self.pointer_positions.get(name, (name, 0))
-        if base in self.abstract_strings or base in self.expired_environment_storage or (
+        if base in self.abstract_strings or base in self.failed_line_inputs or base in self.expired_environment_storage or (
             base is not None and base == self.abstract_environment
         ):
             raise ExternalInputRemainder
@@ -887,7 +990,7 @@ class Lower:
             target, value = binary(node, "=")
             counter = declaration_id(target)
             require(counter in counters, "expected a tracked loop counter")
-            self.integers[counter] = self.scalar_value(value, pointers, indices)
+            self.set_offset_integer(counter, value, pointers, indices)
             return
         require(kind(node) == "UnaryOperator" and len(parts) == 1
                 and node.get("opcode") in ("++", "--"), "unsupported loop increment")
@@ -907,9 +1010,10 @@ class Lower:
         if kind(index) != "DeclRefExpr" or kind(limit) != "CallExpr" or len(inner(limit)) != 2:
             return False
         callee, arg = inner(limit)
-        if self.libc.get(declaration_id(callee)) != "strlen":
+        routine = self.libc.get(declaration_id(callee))
+        if routine not in ("strlen", "wcslen"):
             return False
-        name, extent = self.string_pointer(arg, pointers, "char *", "NoOp")
+        name, extent = self.string_pointer(arg, pointers, "char *" if routine == "strlen" else "wchar_t *", "NoOp")
         base, offset = self.pointer_positions.get(name, (name, 0))
         if base not in self.abstract_strings:
             return False
@@ -1025,7 +1129,7 @@ class Lower:
         value = literal(arguments[1], ("IntegerLiteral", "CharacterLiteral"))
         count = self.constant(arguments[2])
         name, start = self.pointer_positions.get(name, (name, 0))
-        if name in self.abstract_strings or name in self.expired_environment_storage:
+        if name in self.abstract_strings or name in self.failed_line_inputs or name in self.expired_environment_storage:
             raise ExternalInputRemainder
         require(name != self.environment_storage and 0 <= count <= extent - start and 0 <= value <= 127,
                 "unsupported character fill")
@@ -1044,7 +1148,8 @@ class Lower:
                 raise Unsupported("unsupported string literal encoding") from exc
         name, extent = self.string_pointer(arg, pointers, pointer_type, "NoOp")
         name, start = self.pointer_positions.get(name, (name, 0))
-        if name in self.abstract_strings or name in self.expired_environment_storage or name == self.abstract_environment:
+        if (name in self.abstract_strings or name in self.failed_line_inputs
+                or name in self.expired_environment_storage or name == self.abstract_environment):
             raise ExternalInputRemainder
         known = self.character_values.get(name, {})
         for index in range(start, extent):
@@ -1528,18 +1633,21 @@ class Lower:
                     if initializer is not None:
                         require(decl_type == "size_t" or self.track_pointer_offsets,
                                 "unsupported initialized local integer")
-                        self.integers[decl["id"]] = (self.scalar_value(initializer, pointers, indices)
-                                                     if self.track_pointer_offsets else literal(initializer))
+                        if self.track_pointer_offsets:
+                            self.set_offset_integer(decl["id"], initializer, pointers, indices)
+                        else:
+                            self.integers[decl["id"]] = literal(initializer)
         elif node_kind == "BinaryOperator":
             lhs, rhs = binary(node, "=")
             if kind(lhs) == "DeclRefExpr":
                 target = declaration_id(lhs)
                 target = self.global_aliases.get(target, target)
-                if target in self.integers or (self.track_pointer_offsets and target in counters):
+                if target in self.integers or (self.track_pointer_offsets and
+                                               (target in counters or target in self.abstract_lengths)):
                     require(lhs["type"]["qualType"] in ("int", "size_t"), "assignment to immutable integer")
                     call = inner(rhs)
                     if self.track_pointer_offsets:
-                        self.integers[target] = self.scalar_value(rhs, pointers, indices)
+                        self.set_offset_integer(target, rhs, pointers, indices)
                     elif (kind(rhs) == "CallExpr" and len(call) == 2
                             and self.libc.get(declaration_id(call[0])) == "strlen"):
                         self.integers[target] = self.string_length(call[1], pointers, "char *")
@@ -1578,6 +1686,8 @@ class Lower:
                     extent = literal(inner(rhs)[0]) if array else 1
                     self.allocate(pointers, target, extent, array, "new-array" if array else "new")
             else:
+                if self.track_pointer_offsets and self.restore_failed_line(lhs, rhs, pointers, indices):
+                    return
                 if self.track_pointer_offsets and kind(lhs) == "MemberExpr" and not lhs["type"]["qualType"].endswith(" *"):
                     fields, field = self.socket_address_field(lhs)
                     fields[field] = self.scalar_value(rhs, pointers, indices)
@@ -1645,6 +1755,8 @@ class Lower:
             require(len(children) in (2, 3), "unsupported conditional")
             cond = children[0] if self.track_pointer_offsets else strip_implicit(children[0])
             if self.track_pointer_offsets:
+                if self.summarize_trim_newline(children, pointers):
+                    return
                 selected = self.offset_condition(cond, pointers, indices)
             elif kind(cond) == "BinaryOperator":
                 operator = cond.get("opcode")

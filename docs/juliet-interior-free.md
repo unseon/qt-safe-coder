@@ -36,10 +36,14 @@ leaves unsupported consumers of the abstract string inconclusive.
 Repeated lookups of the same key preserve the input choice and
 invalidate previously borrowed pointers.
 
-For line input through `fgets` or `fgetws`, the model considers end of
-input, a concrete value containing ASCII `A`, and an inconclusive path
-for the remaining values. File input is modeled with a literal path and
-a read-only mode. The analyzer does not open the file or read from stdin.
+For line input through `fgets` or `fgetws`, the lowerer explores a
+concrete successful read, an abstract successful read bounded by the
+buffer size, and an unsuccessful read. The successful paths preserve
+the same pointer. The abstract path verifies the guarded newline
+removal without requiring the exact line length. On failure, the
+destination is conservatively treated as indeterminate until the
+caller restores its terminator. File input uses a literal path and a
+read-only mode. The analyzer does not open the file or read from stdin.
 
 For supported Linux IPv4 TCP paths, the model checks the socket setup,
 address fields, and receive-buffer bounds before selecting a concrete
@@ -63,9 +67,12 @@ No sweep produced a conclusive verdict contrary to the Juliet label.
 | Revised source lowering | 94 | 134 | 472 | 432 | 0 | 10 |
 | Console and file input | 94 | 336 | 472 | 230 | 0 | 10 |
 | Console, file, and TCP input | 94 | 528 | 472 | 38 | 0 | 10 |
+| Input-independent environment and stream analysis | 329 | 528 | 237 | 38 | 0 | 10 |
 
-The final sweep detected **528 of 576 bad entries (91.7%)** and
-classified **94 complete pairs** correctly. The remaining 48 bad entries
+The latest full sweep detected **528 of 576 bad entries (91.7%)** and
+classified **329 complete pairs** correctly. Compared with the previous
+full sweep, all bad verdicts were preserved and 235 good entries moved
+from UNKNOWN to PASS. The remaining 48 bad entries
 all use wide environment strings with Linux's narrow `getenv`
 declaration. Clang rejected 10 pairs in the configured dialect, and the
 lowerer left the other 38 pairs inconclusive. The analyzer did not
@@ -88,18 +95,42 @@ results are recorded alongside the full sweep.
 [Revised sweep](benchmarks/juliet-cwe761-full-revised.tsv) ·
 [C++ environment retest](benchmarks/juliet-cwe761-cxx-environment-retest.tsv) ·
 [Console and file sweep](benchmarks/juliet-cwe761-full-streams.tsv) ·
-[Final sweep including TCP](benchmarks/juliet-cwe761-full-sockets.tsv)
+[Full sweep with TCP](benchmarks/juliet-cwe761-full-sockets.tsv) ·
+[Latest full sweep with input-independent analysis](benchmarks/juliet-cwe761-full-input-independent.tsv)
 
 ## Input-independent environment scan retest
 
 All 48 narrow environment pairs were retested after adding the
-input-independent scan. Compared with the final Linux sweep, **47 good
+input-independent scan. Compared with the full sweep that introduced TCP, **47 good
 entries moved from UNKNOWN to PASS** and all **48 bad detections were
 preserved**. The remaining good entry reaches the independent CWE-404
 finding after the scan. This retest covers the 48 environment pairs.
 The table above records the full sweeps at their respective revisions.
 
 [Input-independent environment retest](benchmarks/juliet-cwe761-environment-offset-retest.tsv)
+
+## Input-independent console and file retest
+
+All 192 console and file pairs were retested. **128 good entries moved
+from UNKNOWN to PASS** and all **192 bad detections were preserved**.
+Of the 64 remaining good entries, 60 stop at the repeated stream
+operation boundary and four reach the separate CWE-404 finding.
+
+[Console and file offset retest](benchmarks/juliet-cwe761-stream-offset-retest.tsv)
+
+The same 192 pairs were retested after adding repeated stream
+operations. The 60 good entries previously stopped at that boundary
+moved to PASS, for **188 good passes** overall. All 192 bad entries
+still returned FAIL. The four good entries with an independent
+CWE-404 finding remained UNKNOWN for CWE-761.
+
+Repeated opens or reads broaden the explored stream outcomes. The
+`overapproximate` IR instruction marks the point where a specific
+execution witness has no longer been established. A potential defect
+after this point yields `UNKNOWN` with reason `U008`. A defect found
+before it retains its verdict.
+
+[Repeated stream retest](benchmarks/juliet-cwe761-repeated-stream-retest.tsv)
 
 ## Remaining verification work
 
@@ -115,10 +146,9 @@ receive per path. Another 15 stop at the narrow environment model's
 single-lookup limit. The remaining 49 are the 38 wide environment cases
 that Clang accepted and 11 entries with a separate CWE-404 finding.
 
-The input-independent scan currently covers the bounded environment
-append. Applying the same offset-preservation argument to line input
-and TCP receive requires contracts for their possible buffer states
-on successful and unsuccessful calls.
+The targeted retests cover bounded environment appends and single
+and repeated line reads. Input-independent TCP receive remains outside
+these retests.
 
 ## Reproduction
 
