@@ -58,7 +58,7 @@ $source = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path).Path)
 # Keep stdin encoding unambiguous and exclude preprocessing and line splices.
 if ($source -cmatch '[^\x09\x0a\x0d\x20-\x7e]|[#\\]|\?\?') { Unsupported }
 
-$compiler = (Get-Command $Clang -CommandType Application).Source
+$compiler = (Get-Command $Clang -CommandType Application -TotalCount 1).Source
 $json = $source | & $compiler --driver-mode=g++ -std=c++17 -fsyntax-only -Xclang -ast-dump=json -x c++ -
 if ($LASTEXITCODE -ne 0) { Unsupported }
 $ast = ($json -join "`n") | ConvertFrom-Json

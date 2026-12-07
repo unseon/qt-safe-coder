@@ -1,0 +1,17 @@
+name: Lean and C++ frontend checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: leanprover/lean-action@v1
+        with:
+          build: "true"
+      - run: lake env lean Tests.lean
+      - run: bash tests/cpp-verdicts.sh

@@ -44,9 +44,8 @@ reachable UAF forces `check` to return FAIL. Thus PASS rules out a reachable
 UAF in this semantics. The audit in `Tests.lean` reports that the theorem
 depends on no axioms.
 
-The theorem concerns the typed IR and Lean checker. The CLI parser, compiler,
-and runtime are outside the proof. C++ object and pointer semantics, Qt
-lifetimes, control flow, and Clang-to-IR translation are future work.
+The theorem concerns the typed IR and Lean checker. The trusted components for
+the executable include the CLI parser, compiler, and runtime.
 
 ## Build and verification
 
@@ -83,7 +82,36 @@ read through `q` precedes deletion through `p`. In the unsafe example it
 follows deletion. The IR records those lifetime operations and omits C++ values
 and return behavior.
 
-Both C++ sources passed a Clang C++17 syntax-only check on Windows. The native
-Lean checker reported PASS (0) for `safe.ir` and FAIL (1) for `unsafe.ir`.
-The unsafe C++ source is a static-analysis fixture. Safe C++ checker verdicts
-for these sources are pending a runnable Windows package.
+## C++ source guarantee
+
+For the straight-line subset of single-threaded C++17 described below, a
+`PASS` rules out use-after-free at every modeled dereference, provided that
+the frontend preserves object identity, aliasing, deletion, and operation order.
+This conditional claim combines the Lean theorem with a translation assumption.
+The Clang AST and its translation to IR are trusted. The regression cases check
+that assumption for specific sources.
+
+The subset consists of local `int*` declarations initialized by scalar
+`new int` with an integer literal or by another tracked local pointer, scalar
+`delete`, reads through tracked pointers into local `int` variables, and a
+final return of an integer literal, a tracked local value, or a tracked
+dereference. The model assumes successful allocation and abstracts away integer
+values and return values. Branches and external-call summaries have separate
+translation modes documented in [README.md](README.md). Qt lifetimes,
+concurrency, and general C++ semantics are outside this guarantee.
+
+The frontend emits a single `unsupported` instruction and exits with 2 for
+unsupported syntax. The checker turns that instruction into `UNKNOWN` (2).
+Run the Linux end-to-end checks from the repository root with Clang (`clang`),
+PowerShell (`pwsh`), and the pinned Lean toolchain on PATH:
+
+```sh
+lake build
+lake env lean Tests.lean
+bash tests/cpp-verdicts.sh
+```
+
+The tests compare generated IR with the reference fixtures for the safe and
+unsafe sources, then check the verdict and exit code for all three sources.
+The unsupported fixture contains a loop, which the frontend rejects. Clang
+only parses the inputs. The unsafe fixture is never executed.
