@@ -54,8 +54,9 @@ pairs a safe control (`good`) with a version containing the defect
 | Clang Static Analyzer 19.1.7 | 210 / 459 | 0 | 100% | 45.8% |
 
 Both runs start at the selected Juliet entry. Qt Safe Coder uses the
-Juliet-specific converter. Clang uses its default checkers without
-cross-translation-unit analysis. See the [benchmark report](docs/juliet-uaf.md)
+shared C/C++ lowerer with a Juliet adapter that models the suite's support
+functions. Clang uses its default checkers without cross-translation-unit
+analysis. See the [benchmark report](docs/juliet-uaf.md)
 for the public dataset, file-level diagnostics, and reproduction commands.
 
 ## Documentation

@@ -14,6 +14,8 @@ jobs:
         with:
           build: "true"
       - run: lake env lean Tests.lean
+      - name: Check shared lowering without Juliet
+        run: PYTHONPATH=tools python3 tests/cpp-lowering-smoke.py
       - name: Install Qt development headers
         run: |
           sudo apt-get update

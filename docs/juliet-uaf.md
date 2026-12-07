@@ -9,6 +9,15 @@ The full run compares 459 deliberately flawed entries and 459 controls
 with Clang Static Analyzer 19.1.7. The Clang column counts entries whose
 analysis emitted at least one UAF warning.
 
+Qt Safe Coder's Juliet adapter selects the entry and supplies contracts for
+the suite's support functions. The reusable C/C++ lowering rules live in
+`tools/cpp_to_ir.py`. The default Clang comparison gives Clang the original
+source and support declarations. The tools therefore have different
+information about support functions and, for paired inputs, the called
+function definitions. These measurements apply to the stated Juliet
+configurations. A general C/C++ comparison needs an evaluation on
+independent inputs with matched assumptions.
+
 | Input | Cases | Clang warnings on `bad` | Clang warnings in `good` runs | Qt Safe Coder `bad → FAIL` | Qt Safe Coder `good → PASS` |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Single-file C++ | 272 | 173 | 0 | 272 | 272 |
@@ -51,6 +60,30 @@ detected cases. In `operator_equals_01`, Clang reported the preceding
 - [All Qt Safe Coder verdicts](benchmarks/juliet-cwe416-full-coverage.tsv)
 - [Clang default diagnostics by case and entry](benchmarks/juliet-cwe416-full-clang.tsv)
 - [Clang diagnostics with the entry explicitly selected](benchmarks/juliet-cwe416-entry-clang.tsv)
+
+### Clang with support and companion definitions visible
+
+Clang 19.1.7 also analyzed each selected entry in a temporary wrapper
+translation unit. The wrapper includes the original test source and,
+depending on the run, Juliet's `io.c` and the original companion sources.
+Clang's header-analysis option lets it analyze the selected entry in the
+included source. The wrapper gives the empty numbered placeholders in
+`io.c` distinct names to prevent collisions with file-local helpers.
+The original source files and analyzer checkers are the same across runs.
+
+| Clang entry-point configuration | All UAF detections | Multi-file UAF detections | `good` UAF warnings |
+| --- | ---: | ---: | ---: |
+| Original entry's translation unit | 210 / 459 | 1 / 61 | 0 |
+| Juliet support definitions visible | 210 / 459 | 1 / 61 | 0 |
+| Support and companion definitions visible | 243 / 459 (52.9%) | 34 / 61 | 0 |
+
+All 33 additional detections came from multi-file cases. Joining the
+sources in a wrapper is a controlled visibility experiment and has its
+own translation-unit semantics. The comparison does not measure Clang's
+cross-translation-unit analyzer mode.
+
+- [Support definitions visible TSV](benchmarks/juliet-cwe416-clang-visible-support.tsv)
+- [Support and companion definitions visible TSV](benchmarks/juliet-cwe416-clang-visible-companions.tsv)
 
 ### Prior Juliet evaluations
 
@@ -300,6 +333,8 @@ bash tests/juliet-verdicts.sh /path/to/Juliet/C
 python3 tests/juliet_coverage.py /path/to/Juliet/C juliet-coverage.tsv
 python3 tests/juliet_clang_comparison.py /path/to/Juliet/C juliet-coverage.tsv juliet-clang.tsv --all-cases
 python3 tests/juliet_clang_comparison.py /path/to/Juliet/C juliet-coverage.tsv juliet-clang-entry.tsv --all-cases --entry-only
+python3 tests/juliet_clang_comparison.py /path/to/Juliet/C juliet-coverage.tsv juliet-clang-support.tsv --all-cases --entry-only --include-support
+python3 tests/juliet_clang_comparison.py /path/to/Juliet/C juliet-coverage.tsv juliet-clang-companions.tsv --all-cases --entry-only --include-support --join-companions
 ```
 
 To inspect one selected entry point:

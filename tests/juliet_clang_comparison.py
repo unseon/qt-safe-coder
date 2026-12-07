@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compare default Clang Static Analyzer UAF warnings with a Juliet coverage sweep."""
+"""Compare Clang Static Analyzer UAF warnings with a Juliet coverage sweep."""
 
 import argparse
 import csv
+import json
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -27,24 +28,43 @@ def analyze(args, row):
         files = [files[1] if entry == "good" else files[0]]
     elif args.entry_only and len(files) > 1:
         namespace = namespace.removesuffix("a")
-        files = files[:1]
+        if not args.join_companions:
+            files = files[:1]
     selector = ""
     if args.entry_only:
         selector = f"{namespace}_{entry}" if files[0].endswith(".c") else f"{namespace}::{entry}()"
     status = "NO"
     messages = []
-    for file in files:
+    source_groups = [files] if args.join_companions else [[file] for file in files]
+    for group in source_groups:
+        file = group[0]
         language = ["-x", "c", "-std=c17"] if file.endswith(".c") else ["-std=c++17"]
+        source_arg = str(sources / file)
+        wrapper = None
+        if args.include_support or len(group) > 1:
+            wrapper = "".join(f"#include {json.dumps(str(sources / name))}\n" for name in group)
+            if args.include_support:
+                # io.c reserves these empty symbols to catch linkage mistakes.
+                # Keep them distinct from file-local test functions in a joined TU.
+                placeholders = [f"{prefix}{i}" for prefix in ("good", "bad") for i in range(1, 10)]
+                wrapper += "".join(f"#define {name} juliet_support_{name}\n" for name in placeholders)
+                wrapper += f"#include {json.dumps(str(args.suite / 'testcasesupport/io.c'))}\n"
+                wrapper += "".join(f"#undef {name}\n" for name in placeholders)
+            source_arg = "-"
+            if not file.endswith(".c"):
+                language = ["-x", "c++", "-std=c++17"]
         analysis_flags = ["-DINCLUDEMAIN"] if not selector else [
             "-Xclang", "-analyze-function", "-Xclang", selector,
             "-Xclang", "-analyzer-display-progress", "-Xclang", "-analyzer-output=text",
         ]
+        if wrapper is not None:
+            analysis_flags += ["-Xclang", "-analyzer-opt-analyze-headers"]
         try:
             result = subprocess.run(
                 [args.clang, "--analyze", *language, "-I", str(args.suite / "testcasesupport"),
                  *analysis_flags, omit, "-fno-color-diagnostics", "-o", "/dev/null",
-                 str(sources / file)],
-                capture_output=True, text=True, timeout=60,
+                 source_arg],
+                input=wrapper, capture_output=True, text=True, timeout=60,
             )
             if result.returncode:
                 status = "ERROR"
@@ -88,8 +108,14 @@ def main():
                         help="include C and analyze each file of multi-file cases independently")
     parser.add_argument("--entry-only", action="store_true",
                         help="start at the selected good or bad function in its defining file")
+    parser.add_argument("--include-support", action="store_true",
+                        help="make the original Juliet support implementation visible")
+    parser.add_argument("--join-companions", action="store_true",
+                        help="analyze companion sources together in one temporary translation unit")
     args = parser.parse_args()
     args.suite = args.suite.resolve()
+    if args.include_support and not (args.suite / "testcasesupport/io.c").is_file():
+        parser.error("Juliet support implementation io.c is missing")
 
     with args.coverage.open(newline="") as source:
         rows = [row for row in csv.DictReader(source, delimiter="\t")
