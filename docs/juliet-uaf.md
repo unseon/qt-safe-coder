@@ -1,4 +1,63 @@
-# Juliet C/C++ 1.3 UAF pilot
+# Juliet C/C++ 1.3 use-after-free benchmark
+
+## Clang comparison on all single-file C++ cases
+
+Qt Safe Coder reported UAF in **272 of 272** `bad` entries. Clang Static
+Analyzer 19.1.7 reported UAF in **173 of 272**. Both tools reported zero
+UAFs on the 272 `good` entries. Of the 99 `bad` entries without a Clang
+UAF warning, 95 used array allocation and deletion.
+
+| Allocation and release | `bad` entries | Clang UAF warnings by entry | Qt Safe Coder `FAIL` |
+| --- | ---: | ---: | ---: |
+| `new` and `delete` | 133 | 133 | 133 |
+| `new[]` and `delete[]` | 133 | 38 | 133 |
+| `malloc` and `free` | 6 | 2 | 6 |
+| **Total** | **272** | **173 (63.6%)** | **272 (100%)** |
+
+The comparison uses the single-file C++ subset of NIST SARD Juliet C/C++
+1.3 CWE-416. The manifest contains 459 cases in total, including 126
+single-file C and 61 multi-file cases outside this run. For each included
+case the expected results are `good → PASS` and `bad → FAIL`. The coverage
+sweep records both entries and retains the excluded cases in its counts.
+
+The run used Debian GNU/Linux 13 on x86-64, Debian Clang 19.1.7 (3+b1),
+Lean 4.19.0, and Qt Safe Coder commit
+[`3e8f2cf`](https://github.com/unseon/qt-safe-coder/commit/3e8f2cf01989f099381b3d673fd31034d0fefa0e).
+Clang ran with its default analyzer checks and the `good` and `bad` builds
+selected using `-DOMITBAD` and `-DOMITGOOD`, respectively. A Clang entry
+counts as a detection when `cplusplus.NewDelete` or `unix.Malloc` reports
+`Use of memory after it is freed`. Each entry counts at most once. The
+diagnostic table retains other warnings, including leaks and null pointer
+dereferences, for inspection.
+
+Qt Safe Coder used its Juliet-specific C++ to IR converter followed by the
+Lean lifetime checker. The measurement covers end-to-end behavior on
+these Juliet fixtures. Lean's soundness theorem applies to the modeled
+IR and the paths supplied to the checker. The published comparison
+compares default Clang against this Juliet-specific analysis.
+
+- [Full manifest coverage TSV](benchmarks/juliet-cwe416-coverage.tsv)
+- [Entry-level Clang comparison and diagnostics TSV](benchmarks/juliet-cwe416-clang.tsv)
+
+### Analysis time
+
+One sequential timing run on the same Debian 13 Cloud instance analyzed
+544 C++ entries per tool with three workers and a two-CPU cgroup quota.
+Elapsed time includes subprocess startup and TSV output. Qt Safe Coder's
+time also includes Clang AST generation, IR conversion and Lean checking.
+The coverage driver records the 374 excluded entries without analyzing
+them. The Lean binary was already built.
+
+| Tool | Elapsed wall-clock time |
+| --- | ---: |
+| Clang Static Analyzer 19.1.7 | 14.53 s |
+| Qt Safe Coder | 90.60 s |
+
+Qt Safe Coder took 6.24 times as long in this run. To repeat the
+measurement, prefix each of the two Python commands under Reproduction
+with Bash's `time -p` and run them separately with `--jobs 3`.
+
+## Initial six-case pilot
 
 This pilot uses six unmodified C++ translation units from
 [NIST SARD Juliet C/C++ 1.3](https://samate.nist.gov/SARD/test-suites/112),
@@ -132,6 +191,7 @@ lake build
 lake env lean Tests.lean
 bash tests/juliet-verdicts.sh /path/to/Juliet/C
 python3 tests/juliet_coverage.py /path/to/Juliet/C juliet-coverage.tsv
+python3 tests/juliet_clang_comparison.py /path/to/Juliet/C juliet-coverage.tsv juliet-clang.tsv
 ```
 
 To inspect one selected entry point:

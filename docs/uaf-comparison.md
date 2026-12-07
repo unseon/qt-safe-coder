@@ -6,6 +6,9 @@ The run used Codex Cloud with Debian 13 on x86-64, Clang 19.1.7, Qt 6.8.2
 headers, PowerShell 7.5.4, and Lean 4.19.0. Clang Static Analyzer ran with its
 default checker set and the same Qt include paths as the Qt Safe Coder frontend.
 
+The [Juliet CWE-416 benchmark](juliet-uaf.md) compares both tools on all
+272 single-file C++ cases in that suite.
+
 ## Observed results
 
 🟢 Matches the expected UAF outcome · 🔴 Missed an expected UAF · ⚪ Excluded from scoring.
