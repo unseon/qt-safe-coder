@@ -1,0 +1,10 @@
+name = "qt_safe_coder"
+version = "0.1.0"
+defaultTargets = ["QtSafeCoder", "qt-safe-coder"]
+
+[[lean_lib]]
+name = "QtSafeCoder"
+
+[[lean_exe]]
+name = "qt-safe-coder"
+root = "Main"

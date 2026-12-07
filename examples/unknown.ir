@@ -1,0 +1,3 @@
+alloc p
+call external
+read p
