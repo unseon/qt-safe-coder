@@ -115,26 +115,60 @@ lake exe qt-safe-coder --paths translated.paths.ir
 
 Verified on Windows x64 with Clang 15.0.1 and Lean 4.19.0. The frontend output matched [the two-path fixture](examples/conditional-free.paths.ir). The individual paths returned PASS (0) and FAIL (1), and the combined result was FAIL (1).
 
-#### Shared suffixes and function summaries
+#### Checking a use-after-free across function calls
 
-The frontend's `-Effects` mode translates the conditional free to one
-[`may-free p` instruction](examples/conditional-free.effects.ir), followed by a
-single `read q`. The checker tracks definite liveness by object ID. A possible
-free clears definite liveness for the object, so a later read through any alias
-fails the check. In this mode FAIL means the read lacks a definite liveness
-guarantee. The checker can conservatively flag a read on an infeasible path.
+In [the caller](examples/summary-caller.cpp), `p` and `q` point to the same
+object. The call to `maybeFree(p)` comes before the read through `q`.
 
-This mode also translates a direct call to an external `void(int*)` declaration
-as `call <name> <pointer>`. A supplied summary is either `preserve <name>` or
-`may-free <name>`. Both summaries assume the function affects no other caller
-object or binding. A missing, duplicate, or malformed summary yields UNKNOWN
-when required for checking. The summary models caller-visible lifetime effects.
-It has to be supplied and validated separately from the caller analysis.
+```cpp
+void maybeFree(int* p);
 
-[`summary-caller.cpp`](examples/summary-caller.cpp) calls a function defined in
-[`summary-callee.cpp`](examples/summary-callee.cpp), then reads through an alias.
-With the [supplied summary](examples/summary-callee.effects) the checker returns
-FAIL (1). Omitting the summary file returns UNKNOWN (2).
+int main()
+{
+    int* p = new int(42);
+    int* q = p;
+    maybeFree(p);
+    return *q;
+}
+```
+
+The function is defined in [a separate file](examples/summary-callee.cpp):
+
+```cpp
+void maybeFree(int* p)
+{
+    delete p;
+}
+```
+
+Clang identifies the call and its argument. The frontend emits
+[`summary-caller.effects.ir`](examples/summary-caller.effects.ir):
+
+```text
+alloc p
+alias q p
+call maybeFree p
+read q
+```
+
+The hand-written [function summary](examples/summary-callee.effects) tells the
+checker that the call may free the object passed as its argument:
+
+```text
+may-free maybeFree
+```
+
+Lean looks up that summary at `call maybeFree p`. Because `q` points to the same
+object, the checker can no longer establish that the object is live at `read q`.
+
+| Summary input | Result |
+| --- | --- |
+| `may-free maybeFree` | FAIL (1) |
+| No summary for `maybeFree` | UNKNOWN (2) |
+
+The same mode can represent the local conditional free as
+[`may-free p` followed by one `read q`](examples/conditional-free.effects.ir),
+so the IR can keep a single copy of code shared by both branches.
 
 ```powershell
 pwsh -NoProfile -File ./Translate-Cpp.ps1 examples/summary-caller.cpp -Effects |
@@ -142,9 +176,12 @@ pwsh -NoProfile -File ./Translate-Cpp.ps1 examples/summary-caller.cpp -Effects |
 lake exe qt-safe-coder --effects translated.effects.ir examples/summary-callee.effects
 ```
 
-The effects checker and the supplied function summaries are experimental.
-The machine-checked soundness theorems cover the straight-line and explicit-path
-checkers. Summary inference and full interprocedural analysis remain future work.
+The effects mode accepts direct calls to external `void(int*)` functions.
+Summaries use `preserve <name>` or `may-free <name>` and assume the function
+affects no other caller object or binding. Duplicate or malformed summary
+entries yield UNKNOWN. A FAIL in this mode means the checker lacks a definite
+liveness guarantee. Summaries are supplied manually, and the machine-checked
+soundness theorems cover the straight-line and explicit-path checkers.
 
 ## Vision
 
