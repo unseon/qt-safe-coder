@@ -89,7 +89,31 @@ The examples include C++ counterparts paired with hand-written reference IR. See
 
 ### Experimental Clang frontend
 
-[`Translate-Cpp.ps1`](Translate-Cpp.ps1) reads Clang's JSON AST and emits lifetime IR from one `main` function. It supports local `int*` allocations using scalar `new int(<literal>)`, pointer aliases, reads through those pointers, scalar `delete`, and a final return. It rejects preprocessing, unsupported AST shapes, and Clang syntax errors by emitting a single `unsupported` instruction and exiting with code 2. Arrays and arbitrary function calls fall outside this subset.
+[`Translate-Cpp.ps1`](Translate-Cpp.ps1) converts C++ source into lifetime IR.
+Clang parses and type-checks the source with `-fsyntax-only -Xclang -ast-dump=json`.
+The converter walks the resulting abstract syntax tree (AST), starting at the
+body of `main`. Lean takes the emitted IR and checks object liveness.
+
+| C++ construct | What the converter looks for in the AST | IR emitted |
+| --- | --- | --- |
+| `int* p = new int(42);` | Pointer declaration with a scalar `CXXNewExpr` initializer | `alloc p` |
+| `int* q = p;` | Pointer initializer with a `DeclRefExpr` referring to `p` | `alias q p` |
+| `int value = *q;` or `return *q;` | A unary dereference whose operand refers to `q` | `read q` |
+| `delete p;` | A scalar `CXXDeleteExpr` whose operand refers to `p` | `free p` |
+| Supported `if` guarding a delete | An `IfStmt` with the supported argument-count condition and scalar delete | Two paths, or `may-free p` in effects mode |
+| `maybeFree(p);` | A direct `CallExpr` referring to an external `void(int*)` declaration | `call maybeFree p` in effects mode |
+
+For example, Clang's `DeclRefExpr` for `p` in `int* q = p;` points back to the
+declaration of `p`. The converter uses that declaration ID to resolve the
+reference. The IR records the alias operation, and Lean uses it to update the
+pointer-to-object mapping when checking the program. For an external call, the
+converter records the target and argument; Lean consults the supplied lifetime
+summary when it reaches the call.
+
+The prototype supports the AST shapes shown here and a final return. Arrays,
+preprocessor directives, and unsupported AST shapes produce a single
+`unsupported` instruction with exit code 2, as do Clang syntax errors. The
+converter does not compile or run the C++ program.
 
 With Clang and the pinned Lean toolchain on PATH, run in PowerShell:
 
