@@ -13,10 +13,13 @@ entries separately and expects `PASS` and `FAIL`, respectively.
 | Multi-file | 402 | 382 | 0 | 20 |
 | **Total** | **962** | **928** | **14** | **20** |
 
-All 1,856 conclusive verdicts matched the expected labels. The 14 unknown
-cases are C++ union cases with inactive-member reads. The 20 unsupported
-cases delete a derived object through a base pointer with a nonvirtual
-destructor.
+The checker detected **928 of 962 bad entries (96.5%)**. All 1,856
+conclusive entry verdicts matched the expected labels.
+
+| Inconclusive result | Case pairs | Why the checker stops |
+| --- | ---: | --- |
+| `UNKNOWN` | 14 | The code reads a pointer from an inactive C++ union member. Members share storage, but reading that inactive pointer member is undefined. The model cannot carry a reliable allocation identity from that read to the release. |
+| Unsupported | 20 | The code deletes a derived object through a base pointer whose destructor is nonvirtual. That deletion is undefined for these cases, so the converter cannot model the destructor and release sequence needed to check for a second release. |
 
 [All 1,924 entry verdicts](benchmarks/juliet-cwe415-coverage.tsv)
 
@@ -49,9 +52,8 @@ at scope exit or explicit deletion. The two standalone owner-copy cases
 compare compiler-generated memberwise copying with user-defined deep copies.
 The C union variant models same-type pointer members that share storage.
 
-The C++ union variant reads an inactive member. Variant 82 deletes a
-derived object through a base pointer whose destructor is nonvirtual.
-Those operations are outside the supported C++ semantics of this run.
+The inconclusive patterns above occur in the C++ union variant and
+multi-file variant 82, respectively.
 
 ## Reproduction
 
