@@ -63,17 +63,26 @@ function Convert-QtMain($Main, [string] $Source, [int] $HeaderLength, [string] $
     $begin = $Main.range.begin.offset
     $end = $Main.range.end
     if ($Main.kind -cne 'FunctionDecl' -or $Main.name -cne 'main' -or
-        $Main.loc.file -cne '<stdin>' -or $Main.type.qualType -cne 'int ()' -or
+        $Main.loc.file -cne '<stdin>' -or
         $null -eq $begin -or $begin -lt $HeaderLength -or $null -eq $end.offset -or
         $Source.Substring($HeaderLength, $begin - $HeaderLength).Trim() -or
         $Source.Substring($end.offset + $end.tokLen).Trim()) { Unsupported }
 
-    $body = Get-ChildNode $Main 'CompoundStmt'
+    $argCount = $null
+    if ($Main.type.qualType -ceq 'int ()') {
+        $body = Get-ChildNode $Main 'CompoundStmt'
+    } elseif ($Main.type.qualType -ceq 'int (int, char **)' -and $Main.inner.Count -eq 3 -and
+        $Main.inner[0].kind -ceq 'ParmVarDecl' -and $Main.inner[1].kind -ceq 'ParmVarDecl') {
+        $argCount = $Main.inner[0]
+        $body = $Main.inner[2]
+    } else { Unsupported }
     if (!$body -or $body.inner.Count -eq 0 -or
         $body.inner[-1].kind -cne 'ReturnStmt') { Unsupported }
 
     $pointers = @{}
     $ir = [System.Collections.Generic.List[string]]::new()
+    $branchIndex = -1
+    $otherChild = ''
     for ($i = 0; $i -lt $body.inner.Count; $i++) {
         $statement = $body.inner[$i]
         if ($statement.kind -ceq 'DeclStmt') {
@@ -90,6 +99,18 @@ function Convert-QtMain($Main, [string] $Source, [int] $HeaderLength, [string] $
                 $arg = $ctor.inner[0]
                 if ($arg.kind -ceq 'CXXDefaultArgExpr' -or (Test-NullPointer $arg)) {
                     $ir.Add("alloc $($var.name)")
+                } elseif ((Get-ValueNode $arg).kind -ceq 'ConditionalOperator') {
+                    $choice = Get-ValueNode $arg
+                    if ($branchIndex -ge 0 -or $choice.inner.Count -ne 3 -or
+                        !(Test-ArgumentCountGuard $choice.inner[0] $argCount) -or
+                        $choice.inner[1].kind -cne 'DeclRefExpr' -or
+                        $choice.inner[2].kind -cne 'DeclRefExpr') { Unsupported }
+                    $parent = $pointers[$choice.inner[1].referencedDecl.id]
+                    $otherParent = $pointers[$choice.inner[2].referencedDecl.id]
+                    if (!$parent -or !$otherParent) { Unsupported }
+                    $branchIndex = $ir.Count
+                    $ir.Add("child $($var.name) $parent")
+                    $otherChild = "child $($var.name) $otherParent"
                 } else {
                     $parent = Get-LocalName $arg $pointers
                     if (!$parent) { Unsupported }
@@ -135,6 +156,11 @@ function Convert-QtMain($Main, [string] $Source, [int] $HeaderLength, [string] $
         }
     }
     $ir
+    if ($branchIndex -ge 0) {
+        '---'
+        $ir[$branchIndex] = $otherChild
+        $ir
+    }
 }
 
 function Test-ArgumentCountGuard($Node, $ArgCount) {
@@ -193,19 +219,71 @@ function Get-BorrowedOwner($Node, $Owners, $EmptyOwners) {
     }
 }
 
-function Expand-Block($Block) {
+function Get-MovedOwnerId($Node, [string] $Source, $Owners) {
+    if ($Node.kind -cne 'CXXConstructExpr' -or $Node.ctorType.qualType -cnotmatch ' &&\) noexcept$') {
+        return
+    }
+    $call = Get-ChildNode $Node 'CallExpr'
+    if ($call.inner.Count -ne 2) { return }
+    $callee = Get-ChildNode $call.inner[0] 'DeclRefExpr'
+    $arg = $call.inner[1]
+    $begin = $callee.range.begin
+    $end = $callee.range.end
+    if ($callee.referencedDecl.kind -cne 'FunctionDecl' -or
+        $callee.referencedDecl.name -cne 'move' -or $arg.kind -cne 'DeclRefExpr' -or
+        $arg.referencedDecl.kind -cne 'VarDecl' -or $null -eq $begin.offset -or
+        $null -eq $end.offset) { return }
+    $name = $Source.Substring($begin.offset, $end.offset + $end.tokLen - $begin.offset)
+    if ($name -ceq 'std::move' -and $Owners.ContainsKey($arg.referencedDecl.id)) {
+        $arg.referencedDecl.id
+    }
+}
+
+function Expand-Block($Block, [bool] $InsideLoop = $false) {
     foreach ($statement in $Block.inner) {
-        $statement
-        if ($statement.kind -ceq 'CompoundStmt') {
-            Expand-Block $statement
+        if ($statement.kind -ceq 'ForStmt') {
+            if ($InsideLoop -or $statement.inner.Count -ne 5 -or $statement.inner[1].kind) {
+                @{ kind = 'UnsupportedBlock' }
+                return
+            }
+            $counter = Get-ChildNode $statement.inner[0] 'VarDecl'
+            $init = Get-ChildNode $counter 'IntegerLiteral'
+            $test = $statement.inner[2]
+            $inc = $statement.inner[3]
+            $loopBody = $statement.inner[4]
+            if ($counter.type.qualType -cne 'int' -or $counter.storageClass -or $init.value -cne '0' -or
+                $test.kind -cne 'BinaryOperator' -or $test.opcode -cne '<' -or $test.inner.Count -ne 2 -or
+                $test.inner[1].kind -cne 'IntegerLiteral' -or $test.inner[1].value -cnotmatch '^[1-4]$' -or
+                $inc.kind -cne 'UnaryOperator' -or $inc.opcode -cne '++' -or
+                $loopBody.kind -cne 'CompoundStmt') {
+                @{ kind = 'UnsupportedBlock' }
+                return
+            }
+            $testRef = Get-ValueNode $test.inner[0]
+            $incRef = Get-ChildNode $inc 'DeclRefExpr'
+            if ($testRef.kind -cne 'DeclRefExpr' -or $testRef.referencedDecl.id -cne $counter.id -or
+                $incRef.referencedDecl.id -cne $counter.id) {
+                @{ kind = 'UnsupportedBlock' }
+                return
+            }
+            for ($iteration = 0; $iteration -lt [int]$test.inner[1].value; $iteration++) {
+                $loopBody
+                Expand-Block $loopBody $true
+                @{ kind = 'ScopeExit' }
+            }
+        } elseif ($statement.kind -ceq 'CompoundStmt') {
+            $statement
+            Expand-Block $statement $InsideLoop
             @{ kind = 'ScopeExit' }
+        } else {
+            $statement
         }
     }
 }
 
 $source = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path).Path)
 # Allow one leading header for the selected subset.
-$memoryHeader = '\A[ \t]*#[ \t]*include[ \t]+<memory>[ \t]*\r?\n'
+$memoryHeader = '\A[ \t]*#[ \t]*include[ \t]+<memory>[ \t]*\r?\n(?:[ \t]*#[ \t]*include[ \t]+<utility>[ \t]*\r?\n)?'
 $qtHeader = '\A[ \t]*#[ \t]*include[ \t]+<QObject>[ \t]*\r?\n'
 $hasMemory = $source -cmatch $memoryHeader
 $hasQt = $source -cmatch $qtHeader
@@ -292,15 +370,25 @@ for ($i = 0; $i -lt $statements.Count; $i++) {
             $var.name -cnotmatch '^[A-Za-z_][A-Za-z_0-9]*$') { Unsupported }
         $init = $var.inner[0]
         $name = $var.name
+        $pointers.Remove($var.id)
         if ($hasMemory -and !$usedNames.Add($name)) {
             # Use a name that cannot collide with a C++ identifier.
             $name = "0_$i"
         }
         if ($hasMemory -and (Test-UniqueIntOwner $var.type)) {
-            if (!(Test-MakeUniqueInt $init $source)) { Unsupported }
+            if (Test-MakeUniqueInt $init $source) {
+                $ir.Add("alloc $name")
+            } else {
+                $moved = Get-MovedOwnerId $init $source $owners
+                if (!$moved) { Unsupported }
+                if ($emptyOwners.Add($moved)) {
+                    $ir.Add("alias $name $($owners[$moved])")
+                } else {
+                    [void] $emptyOwners.Add($var.id)
+                }
+            }
             $owners[$var.id] = $name
             $scopes.Peek().Add($var.id)
-            $ir.Add("alloc $name")
         } elseif ($var.type.qualType -ceq 'int *') {
             $pointerNames[$var.id] = $name
             if ($hasMemory -and $init.kind -ceq 'ImplicitCastExpr' -and

@@ -9,6 +9,11 @@ check_verdict() {
     local example=$1 expected_translation=$2 expected_verdict=$3 expected_exit=$4
     shift 4
     local ir="$scratch/$example.ir" translation_exit=0 verdict_exit=0 verdict
+    local checker_args=()
+    if [[ ${1:-} == paths ]]; then
+        checker_args=(--paths)
+        shift
+    fi
 
     pwsh -NoProfile -File ./Translate-Cpp.ps1 "examples/$example.cpp" "$@" > "$ir" ||
         translation_exit=$?
@@ -24,7 +29,7 @@ check_verdict() {
         diff -u "examples/$example.ir" "$ir"
     fi
 
-    verdict=$(lake exe qt-safe-coder "$ir") || verdict_exit=$?
+    verdict=$(lake exe qt-safe-coder "${checker_args[@]}" "$ir") || verdict_exit=$?
     if [[ $verdict != "$expected_verdict" || $verdict_exit != "$expected_exit" ]]; then
         printf '%s.cpp: expected %s (%s), got %s (%s)\n' \
             "$example" "$expected_verdict" "$expected_exit" "$verdict" "$verdict_exit" >&2
@@ -41,11 +46,47 @@ check_verdict unique-ptr-unsafe 0 FAIL 1
 check_verdict unique-ptr-custom-deleter 2 UNKNOWN 2
 check_verdict unique-ptr-scope-safe 0 PASS 0
 check_verdict unique-ptr-scope-unsafe 0 FAIL 1
+check_verdict unique-ptr-move-safe 0 PASS 0
+check_verdict unique-ptr-move-unsafe 0 FAIL 1
+check_verdict unique-ptr-loop-safe 0 PASS 0
+check_verdict unique-ptr-loop-unsafe 0 FAIL 1
+
+sed '/auto b = std::move(a);/a\    a = std::move(b);' \
+    examples/unique-ptr-move-safe.cpp > "$scratch/move-assignment.cpp"
+code=0
+ir=$(pwsh -NoProfile -File ./Translate-Cpp.ps1 "$scratch/move-assignment.cpp") || code=$?
+[[ $code == 2 && $ir == unsupported ]]
+
+sed 's/i < 2/i < 5/' examples/unique-ptr-loop-safe.cpp > "$scratch/loop-limit.cpp"
+code=0
+ir=$(pwsh -NoProfile -File ./Translate-Cpp.ps1 "$scratch/loop-limit.cpp") || code=$?
+[[ $code == 2 && $ir == unsupported ]]
 
 if [[ -n ${QT_INCLUDE:-} ]]; then
     check_verdict qobject-detach 0 PASS 0 -QtInclude "$QT_INCLUDE"
     check_verdict qobject-reparent-unsafe 0 FAIL 1 -QtInclude "$QT_INCLUDE"
     check_verdict qobject-deferred 2 UNKNOWN 2 -QtInclude "$QT_INCLUDE"
+    check_verdict qobject-choice-safe 0 PASS 0 paths -QtInclude "$QT_INCLUDE"
+    check_verdict qobject-choice-unsafe 0 FAIL 1 paths -QtInclude "$QT_INCLUDE"
+
+    awk '/^---$/ { second = 1; next } { print > (second ? right : left) }' \
+        left="$scratch/left.ir" right="$scratch/right.ir" "$scratch/qobject-choice-unsafe.ir"
+    code=0
+    verdict=$(lake exe qt-safe-coder "$scratch/left.ir") || code=$?
+    [[ $verdict == FAIL && $code == 1 ]]
+    [[ $(lake exe qt-safe-coder "$scratch/right.ir") == PASS ]]
+    # A missing free, a wrong parent, and a missing path each change the verdict.
+    sed '/^free a$/d' "$scratch/left.ir" > "$scratch/missing-free.ir"
+    sed 's/^child child a$/child child b/' "$scratch/left.ir" > "$scratch/wrong-parent.ir"
+    [[ $(lake exe qt-safe-coder "$scratch/missing-free.ir") == PASS ]]
+    [[ $(lake exe qt-safe-coder "$scratch/wrong-parent.ir") == PASS ]]
+    [[ $(lake exe qt-safe-coder --paths "$scratch/right.ir") == PASS ]]
+
+    sed 's/argc > 1/argc < 2/' examples/qobject-choice-unsafe.cpp > "$scratch/unsupported-choice.cpp"
+    code=0
+    ir=$(pwsh -NoProfile -File ./Translate-Cpp.ps1 "$scratch/unsupported-choice.cpp" \
+        -QtInclude "$QT_INCLUDE") || code=$?
+    [[ $code == 2 && $ir == unsupported ]]
 
     source=examples/qobject-reparent-unsafe.cpp
     annotated_ir="$scratch/qobject-locations.ir"

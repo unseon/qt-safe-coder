@@ -22,6 +22,11 @@ def parseLine (line : String) : Option Instr :=
   | ["alias", dst, src] => some (.alias dst src)
   | ["free", ptr] => some (.free ptr)
   | ["read", ptr] => some (.read ptr)
+  | ["schedule-delete", ptr] => some (.scheduleDelete ptr)
+  | ["deliver-delete", ptr] => some (.deliverDelete ptr)
+  | ["queue", name, context, capture] => some (.queue name context capture false)
+  | ["queue-guarded", name, context, capture] => some (.queue name context capture true)
+  | ["invoke", name] => some (.invoke name)
   | _ => some .unsupported
 
 def parseProgram (contents : String) : Program :=
@@ -76,6 +81,10 @@ def checkExplained (instructions : List LocatedInstr) (s : State)
     | .ok next =>
       let destructions := match entry.instr with
         | .free ptr =>
+          match s.env ptr with
+          | some obj => ⟨obj, entry.location, ptr, s.ancestors⟩ :: destructions
+          | none => destructions
+        | .deliverDelete ptr =>
           match s.env ptr with
           | some obj => ⟨obj, entry.location, ptr, s.ancestors⟩ :: destructions
           | none => destructions

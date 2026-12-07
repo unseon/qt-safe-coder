@@ -7,6 +7,10 @@ inductive Instr where
   | alias (dst src : String)
   | free (ptr : String)
   | read (ptr : String)
+  | scheduleDelete (ptr : String)
+  | deliverDelete (ptr : String)
+  | queue (name context capture : String) (guarded : Bool)
+  | invoke (name : String)
   | unsupported
   deriving Repr
 
@@ -17,8 +21,11 @@ structure State where
   live : Nat → Bool
   next : Nat
   ancestors : Nat → List Nat
+  pendingDelete : Nat → Bool
+  callbacks : String → Option (Nat × Nat × Bool)
 
-def initial : State := ⟨fun _ => none, fun _ => false, 0, fun _ => []⟩
+def initial : State :=
+  ⟨fun _ => none, fun _ => false, 0, fun _ => [], fun _ => false, fun _ => none⟩
 
 def bind (s : State) (ptr : String) (obj : Nat) : State :=
   { s with env := fun name => if name == ptr then some obj else s.env name }
@@ -49,6 +56,15 @@ def updateParentChain (s : State) (obj : Nat) (chain : List Nat) : State :=
         let old := s.ancestors id
         if old.contains obj then old.takeWhile (· != obj) ++ (obj :: chain) else old }
 
+def schedule (s : State) (obj : Nat) : State :=
+  { s with pendingDelete := fun id => if id == obj then true else s.pendingDelete id }
+
+def bindCallback (s : State) (name : String) (callback : Option (Nat × Nat × Bool)) : State :=
+  { s with callbacks := fun id => if id == name then callback else s.callbacks id }
+
+def callbackSafe (s : State) (context capture : Nat) (guarded : Bool) : Bool :=
+  !s.live context || s.live capture || guarded
+
 /-- Operational rules. A dead-object read has a fault transition; unsupported
     instructions, unbound operands and invalid frees have no transition. -/
 inductive Step : State → Instr → Option State → Prop where
@@ -66,6 +82,19 @@ inductive Step : State → Instr → Option State → Prop where
       Step s (.read ptr) (some s)
   | uaf : s.env ptr = some obj → s.live obj = false →
       Step s (.read ptr) none
+  | scheduleDelete : s.env ptr = some obj → s.live obj = true →
+      Step s (.scheduleDelete ptr) (some (schedule s obj))
+  | deliverDelete : s.env ptr = some obj → (s.live obj && s.pendingDelete obj) = true →
+      Step s (.deliverDelete ptr) (some (destroy s obj))
+  | queue : s.env context = some ctx → s.env capture = some obj →
+      (s.live ctx && s.live obj && (s.callbacks name).isNone) = true →
+      Step s (.queue name context capture guarded) (some (bindCallback s name (some (ctx, obj, guarded))))
+  | invoke : s.callbacks name = some (ctx, obj, guarded) →
+      callbackSafe s ctx obj guarded = true →
+      Step s (.invoke name) (some (bindCallback s name none))
+  | callbackUaf : s.callbacks name = some (ctx, obj, guarded) →
+      callbackSafe s ctx obj guarded = false →
+      Step s (.invoke name) none
 
 /-- A UAF is reachable after zero or more successful steps. -/
 inductive ReachesUAF : State → Program → Prop where
@@ -108,6 +137,26 @@ def checkStep (s : State) : Instr → Except Verdict State
     match s.env ptr with
     | some obj => if s.live obj then .ok s else .error .fail
     | none => .error .unknown
+  | .scheduleDelete ptr =>
+    match s.env ptr with
+    | some obj => if s.live obj then .ok (schedule s obj) else .error .unknown
+    | none => .error .unknown
+  | .deliverDelete ptr =>
+    match s.env ptr with
+    | some obj => if s.live obj && s.pendingDelete obj then .ok (destroy s obj) else .error .unknown
+    | none => .error .unknown
+  | .queue name context capture guarded =>
+    match s.env context, s.env capture with
+    | some ctx, some obj =>
+      if s.live ctx && s.live obj && (s.callbacks name).isNone then
+        .ok (bindCallback s name (some (ctx, obj, guarded)))
+      else .error .unknown
+    | _, _ => .error .unknown
+  | .invoke name =>
+    match s.callbacks name with
+    | some (ctx, obj, guarded) =>
+      if callbackSafe s ctx obj guarded then .ok (bindCallback s name none) else .error .fail
+    | none => .error .unknown
   | .unsupported => .error .unknown
 
 def checkFrom (s : State) : Program → Verdict
@@ -130,6 +179,13 @@ theorem checkFrom_rejects_uaf (fault : ReachesUAF s program) :
       rw [bound]
       dsimp only
       rw [dead]
+      rfl
+    | callbackUaf bound invalid =>
+      unfold checkFrom checkStep
+      dsimp only
+      rw [bound]
+      dsimp only
+      rw [invalid]
       rfl
   | later step _ ih =>
     cases step with
@@ -166,6 +222,34 @@ theorem checkFrom_rejects_uaf (fault : ReachesUAF s program) :
       rw [bound]
       dsimp only
       rw [live]
+      exact ih
+    | scheduleDelete bound live =>
+      unfold checkFrom checkStep
+      dsimp only
+      rw [bound]
+      dsimp only
+      rw [live]
+      exact ih
+    | deliverDelete bound pending =>
+      unfold checkFrom checkStep
+      dsimp only
+      rw [bound]
+      dsimp only
+      rw [pending]
+      exact ih
+    | queue ctx obj ready =>
+      unfold checkFrom checkStep
+      dsimp only
+      rw [ctx, obj]
+      dsimp only
+      rw [ready]
+      exact ih
+    | invoke bound safe =>
+      unfold checkFrom checkStep
+      dsimp only
+      rw [bound]
+      dsimp only
+      rw [safe]
       exact ih
 
 theorem check_sound (accepted : check program = .pass) : ¬ ReachesUAF initial program := by

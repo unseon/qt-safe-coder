@@ -16,6 +16,11 @@ and checker share only the IR, state, and primitive updates.
 | `alias q p` | Copy the object identity bound to `p` into `q`, even if the object is dead. |
 | `free p` | Mark the live object bound to `p` and all its descendants dead. All aliases retain their bindings. |
 | `read p` | Take a normal step for a live object and a UAF fault step for a dead object. |
+| `schedule-delete p` | Mark a live object for later destruction. |
+| `deliver-delete p` | Destroy a live object with a pending delete, including its descendants. |
+| `queue id context capture` | Register one invocation with a live context and capture, recording their object identities. |
+| `queue-guarded id context capture` | Register an invocation that checks the captured object's liveness before access. |
+| `invoke id` | Consume an invocation. Skip it if its context is dead. With a live context, accessing a dead unguarded capture is a UAF. |
 
 Execution starts with no bindings and no live objects. Allocation always
 succeeds and assigns a new identity, including when the destination is

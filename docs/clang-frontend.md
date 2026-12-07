@@ -62,8 +62,16 @@ including one initialized with `nullptr`. Reading through the pointer before
 it acquires a tracked binding yields `UNKNOWN`. After a block exits, a
 pointer declared outside it retains its alias to the now-destroyed object.
 
-Custom deleters, moves, ownership transfer, branches, early returns, and
-manual deletion in a translation unit with `<memory>` are outside this subset.
+With optional `#include <utility>` immediately after `<memory>`, the frontend
+also recognizes move construction from a tracked owner with `std::move`. The
+destination takes the existing object identity and the source becomes empty.
+Move assignment and custom deleters remain unsupported.
+
+The frontend expands a non-nested `for (int i = 0; i < N; ++i)` with a braced
+body and a literal bound from 1 through 4. Each iteration has its own scope
+and fresh allocated identities. The loop counter is used only for control.
+A loop outside this subset is unsupported. Branches, early returns, and
+manual deletion in a translation unit with `<memory>` remain unsupported.
 Any remaining owners are destroyed at the end of `main`, after its final
 modeled read. The frontend omits those destructor events because no supported
 operation observes them.
@@ -83,7 +91,7 @@ operations and preserves their lifetime effects.
 ## QObject parenting
 
 With Clang and Qt 6 development headers installed, the frontend accepts a
-single leading `#include <QObject>` followed by a straight-line `int main()`.
+single leading `#include <QObject>` followed by `main`.
 It models the public Qt API's lifetime effects.
 
 | Supported source operation | Lifetime IR |
@@ -96,12 +104,19 @@ It models the public Qt API's lifetime effects.
 | `delete object` | `free` |
 | `object->parent();` with its result discarded | `read` of the receiver |
 
+With `int main(int argc, char**)`, one construction can choose between
+two tracked parent pointers with `new QObject(argc > k ? a : b)`, where
+`k` is an integer literal. This emits two full paths separated by `---`.
+Use `lake exe qt-safe-coder --paths translated.ir` to check them together.
+An unsupported condition produces `UNKNOWN`. See the
+[branching fixture](../examples/qobject-choice-unsafe.cpp).
+
 The translation assumes ordinary single-threaded Qt Core, successful
 allocation, and no reentrant lifetime effects. The prototype uses the
 resolved member calls in Clang's AST and the trusted Qt headers supplied in
 `-QtInclude`. It does not translate the implementation of Qt's child list.
-Other calls such as `deleteLater()`, control flow, and stack-allocated
-QObjects are outside the automatic frontend subset.
+Other calls such as `deleteLater()`, other forms of control flow, and
+stack-allocated QObjects are outside the automatic frontend subset.
 
 ```sh
 export QT_INCLUDE="$(pkg-config --variable=includedir Qt6Core)"

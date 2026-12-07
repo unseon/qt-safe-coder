@@ -1,0 +1,13 @@
+alloc a
+alloc b
+child child a
+free a
+read child
+free b
+---
+alloc a
+alloc b
+child child b
+free a
+read child
+free b

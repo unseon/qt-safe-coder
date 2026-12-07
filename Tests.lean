@@ -74,6 +74,49 @@ example : checkPaths [] = .unknown := rfl
 
 #print axioms QtSafeCoder.checkPaths_sound
 
+-- These paths represent a raw pointer erased from a vector, while Qt retains
+-- ownership. Erasure changes the container and leaves the pointee's IR binding.
+def afterRawErase : Program :=
+  [.alloc "parent", .child "object" "parent", .alias "borrow" "object"]
+
+example : check (afterRawErase ++ [.read "borrow", .free "parent"]) = .pass := rfl
+example : check (afterRawErase ++ [.free "parent", .read "borrow"]) = .fail := rfl
+
+-- Erasing an owning element destroys its pointee and preserves the other one.
+def afterOwningErase : Program :=
+  [.alloc "removed", .alloc "remaining", .alias "old" "removed",
+    .alias "retained" "remaining", .free "removed"]
+
+example : check (afterOwningErase ++ [.read "old"]) = .fail := rfl
+example : check (afterOwningErase ++ [.read "retained"]) = .pass := rfl
+
+def vectorValueBorrow : Program :=
+  [.alloc "buffer", .child "element" "buffer", .alias "borrow" "element"]
+
+example : check (vectorValueBorrow ++ [.read "borrow"]) = .pass := rfl
+example : check (vectorValueBorrow ++ [.free "buffer", .alloc "buffer",
+    .child "element" "buffer", .read "borrow"]) = .fail := rfl
+example : check [.alloc "buffer", .child "ownerSlot" "buffer", .alloc "pointee",
+    .alias "borrow" "pointee", .free "buffer", .alloc "buffer",
+    .child "ownerSlot" "buffer", .read "borrow", .free "pointee"] = .pass := rfl
+
+def scheduledRead : Program := [.alloc "object", .alias "borrow" "object", .scheduleDelete "object"]
+
+example : check (scheduledRead ++ [.read "borrow", .deliverDelete "object"]) = .pass := rfl
+example : check (scheduledRead ++ [.deliverDelete "object", .read "borrow"]) = .fail := rfl
+example : check [.alloc "object", .deliverDelete "object"] = .unknown := rfl
+example : checkPaths [scheduledRead ++ [.read "borrow"],
+    scheduledRead ++ [.deliverDelete "object", .read "borrow"]] = .fail := rfl
+
+def queuedRead (guarded : Bool) : Program :=
+  [.alloc "ctx", .alloc "capture", .queue "callback" "ctx" "capture" guarded]
+
+example : check (queuedRead false ++ [.invoke "callback"]) = .pass := rfl
+example : check (queuedRead false ++ [.free "capture", .invoke "callback"]) = .fail := rfl
+example : check (queuedRead true ++ [.free "capture", .invoke "callback"]) = .pass := rfl
+example : check (queuedRead false ++ [.free "ctx", .free "capture", .invoke "callback"]) = .pass := rfl
+example : check [.invoke "unregistered"] = .unknown := rfl
+
 def crossingCall : List EffectInstr :=
   [.base (.alloc "p"), .base (.alias "q" "p"), .call "maybeFree" "p", .base (.read "q")]
 

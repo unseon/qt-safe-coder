@@ -1,0 +1,4 @@
+alloc a
+alias p a
+alias b a
+read p
