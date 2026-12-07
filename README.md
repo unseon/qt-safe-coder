@@ -57,7 +57,21 @@ lake env lean Tests.lean
 lake exe qt-safe-coder examples/safe.ir
 ```
 
-The examples include C++ counterparts paired with hand-written IR. The theorem applies to the typed IR. Clang-to-IR translation and C++ and Qt integration remain future work. See [Phase 0 details](PHASE0.md) for the model, assumptions, and full verification commands.
+The examples include C++ counterparts paired with hand-written reference IR. See [Phase 0 details](PHASE0.md) for the model, assumptions, and full verification commands.
+
+### Experimental Clang frontend
+
+[`Translate-Cpp.ps1`](Translate-Cpp.ps1) reads Clang's JSON AST and emits IR for a single straight-line `int main()`. It supports local `int*` allocations using scalar `new int(<literal>)`, pointer aliases, reads through those pointers, scalar `delete`, and a final return. It rejects preprocessing, unsupported AST shapes, and Clang syntax errors by emitting a single `unsupported` instruction and exiting with code 2. For example, branches, arrays, and arbitrary function calls fall outside this subset.
+
+With Clang and the pinned Lean toolchain on PATH, run in PowerShell:
+
+```powershell
+pwsh -NoProfile -File ./Translate-Cpp.ps1 examples/safe.cpp |
+    Set-Content -Encoding ascii translated.ir
+lake exe qt-safe-coder translated.ir
+```
+
+On Windows x64 with Clang 15.0.1, the frontend emitted the existing fixture IR for both C++ examples. The Lean checker returned PASS (0) for the safe one and FAIL (1) for the unsafe one. The frontend is an experimental C++-to-IR translation. The machine-checked theorem covers the resulting typed IR.
 
 ## Vision
 
