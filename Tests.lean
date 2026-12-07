@@ -26,3 +26,14 @@ example : check [.alloc "p", .free "p", .free "p"] = .unknown := rfl
 example : check [.unsupported, .alloc "p", .free "p", .read "p"] = .unknown := rfl
 
 #print axioms QtSafeCoder.check_sound
+
+def noFree : Program := [.alloc "p", .alias "q" "p", .read "q"]
+
+example : checkPaths [noFree] = .pass := rfl
+example : checkPaths [noFree, danglingAlias] = .fail := rfl
+example : checkPaths [danglingAlias, noFree] = .fail := rfl
+example : checkPaths [noFree, [.unsupported]] = .unknown := rfl
+example : checkPaths [[.unsupported], danglingAlias] = .fail := rfl
+example : checkPaths [] = .unknown := rfl
+
+#print axioms QtSafeCoder.checkPaths_sound
