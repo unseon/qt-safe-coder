@@ -17,7 +17,8 @@ flowchart TD
     A[AI or human-generated C++ code] --> B[Clang AST and CFG]
     B --> C[Safety IR]
     C --> D[Lean-based Safety Engine]
-    P[Lean semantics and soundness proofs] -.-> D
+    C ~~~ P[Lean semantics and soundness proofs]
+    P -.-> D
     D --> E[PASS / FAIL / UNKNOWN]
     E -->|Correction or further analysis| A
     E -->|PASS within supported scope| F[Existing C++ build toolchain]
