@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)] [string] $Path,
-    [string] $Clang = 'clang'
+    [string] $Clang = 'clang',
+    [switch] $Effects
 )
 
 $ErrorActionPreference = 'Stop'
@@ -62,9 +63,19 @@ $json = $source | & $compiler --driver-mode=g++ -std=c++17 -fsyntax-only -Xclang
 if ($LASTEXITCODE -ne 0) { Unsupported }
 $ast = ($json -join "`n") | ConvertFrom-Json
 $decls = @($ast.inner | Where-Object { -not $_.isImplicit })
-if ($decls.Count -ne 1) { Unsupported }
-$main = $decls[0]
+$mains = @($decls | Where-Object { $_.name -ceq 'main' })
+if ($mains.Count -ne 1 -or (!$Effects -and $decls.Count -ne 1)) { Unsupported }
+$main = $mains[0]
 if ($main.kind -cne 'FunctionDecl' -or $main.name -cne 'main') { Unsupported }
+$callees = @{}
+$seenNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+foreach ($decl in $decls) {
+    if ($decl.id -ceq $main.id) { continue }
+    if ($decl.kind -cne 'FunctionDecl' -or $decl.type.qualType -cne 'void (int *)' -or
+        $decl.storageClass -ceq 'static' -or $decl.name -cnotmatch '^[A-Za-z_][A-Za-z_0-9]*$' -or
+        !(Get-ChildNode $decl 'ParmVarDecl') -or !$seenNames.Add($decl.name)) { Unsupported }
+    $callees[$decl.id] = $decl.name
+}
 $argCount = $null
 if ($main.type.qualType -ceq 'int ()') {
     $body = Get-ChildNode $main 'CompoundStmt'
@@ -107,13 +118,24 @@ for ($i = 0; $i -lt $statements.Count; $i++) {
         $ptr = Get-FreePointer $statement $pointers
         if (!$ptr) { Unsupported }
         $ir.Add("free $ptr")
+    } elseif ($Effects -and $statement.kind -ceq 'CallExpr') {
+        if ($statement.inner.Count -ne 2) { Unsupported }
+        $callee = $statement.inner[0]
+        $ref = Get-ChildNode $callee 'DeclRefExpr'
+        if ($callee.kind -cne 'ImplicitCastExpr' -or $callee.castKind -cne 'FunctionToPointerDecay' -or
+            $ref.referencedDecl.kind -cne 'FunctionDecl') { Unsupported }
+        $name = $callees[$ref.referencedDecl.id]
+        $ptr = Get-LocalName $statement.inner[1] $pointers
+        if (!$name -or !$ptr) { Unsupported }
+        $ir.Add("call $name $ptr")
     } elseif ($statement.kind -ceq 'IfStmt') {
         if ($conditionalFree -ge 0 -or $statement.inner.Count -ne 2 -or
             !(Test-ArgumentCountGuard $statement.inner[0] $argCount)) { Unsupported }
         $ptr = Get-FreePointer $statement.inner[1] $pointers
         if (!$ptr) { Unsupported }
         $conditionalFree = $ir.Count
-        $ir.Add("free $ptr")
+        if ($Effects) { $ir.Add("may-free $ptr") }
+        else { $ir.Add("free $ptr") }
     } elseif ($statement.kind -ceq 'ReturnStmt' -and $i -eq $statements.Count - 1) {
         if ($statement.inner.Count -ne 1) { Unsupported }
         $expr = $statement.inner[0]
@@ -126,7 +148,7 @@ for ($i = 0; $i -lt $statements.Count; $i++) {
 }
 if ($statements[-1].kind -cne 'ReturnStmt') { Unsupported }
 
-if ($conditionalFree -ge 0) {
+if ($conditionalFree -ge 0 -and !$Effects) {
     for ($i = 0; $i -lt $ir.Count; $i++) {
         if ($i -ne $conditionalFree) { $ir[$i] }
     }

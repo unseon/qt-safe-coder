@@ -37,3 +37,16 @@ example : checkPaths [[.unsupported], danglingAlias] = .fail := rfl
 example : checkPaths [] = .unknown := rfl
 
 #print axioms QtSafeCoder.checkPaths_sound
+
+def crossingCall : List EffectInstr :=
+  [.base (.alloc "p"), .base (.alias "q" "p"), .call "maybeFree" "p", .base (.read "q")]
+
+example : checkEffects [("maybeFree", .mayFree)] crossingCall = .fail := rfl
+example : checkEffects [] crossingCall = .unknown := rfl
+example : checkEffects [("maybeFree", .preservesLiveness)] crossingCall = .pass := rfl
+
+example : checkEffects [] [.base (.alloc "p"), .base (.alias "q" "p"),
+    .mayFree "p", .base (.alloc "p"), .base (.read "q")] = .fail := rfl
+
+example : checkEffects [] [.base (.alloc "p"), .mayFree "p",
+    .base (.alloc "p"), .base (.read "p")] = .pass := rfl

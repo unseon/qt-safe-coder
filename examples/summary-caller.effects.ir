@@ -1,0 +1,4 @@
+alloc p
+alias q p
+call maybeFree p
+read q
