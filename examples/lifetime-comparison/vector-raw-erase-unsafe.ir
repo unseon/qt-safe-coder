@@ -1,0 +1,4 @@
+alloc parent
+child child parent
+free parent
+read child

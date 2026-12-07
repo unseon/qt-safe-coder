@@ -1,0 +1,5 @@
+alloc context
+alloc object
+queue-guarded 0_callback_0 context object
+free object
+invoke 0_callback_0

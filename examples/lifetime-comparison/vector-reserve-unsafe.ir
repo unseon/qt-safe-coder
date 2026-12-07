@@ -1,0 +1,7 @@
+alloc 0_buffer
+child 0_element 0_buffer
+alias borrowed 0_element
+free 0_buffer
+alloc 0_buffer
+child 0_element 0_buffer
+read borrowed

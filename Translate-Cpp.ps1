@@ -59,7 +59,211 @@ function Format-QtLocation($Statement, [string] $Source, [string] $SourcePath) {
     ([string][char]9) + "# source ${SourcePath}:$line"
 }
 
-function Convert-QtMain($Main, [string] $Source, [int] $HeaderLength, [string] $SourcePath) {
+function Unwrap-Ast($Node, [string[]] $Kinds) {
+    while ($Node.kind -cin $Kinds -and $Node.inner.Count -eq 1) {
+        $Node = $Node.inner[0]
+    }
+    $Node
+}
+
+function Get-AstType($Node) {
+    $Node.type.desugaredQualType ?? $Node.type.qualType
+}
+
+function Get-DeclId($Node) {
+    if ($Node.kind -ceq 'DeclRefExpr' -and $Node.referencedDecl.kind -ceq 'VarDecl') {
+        $Node.referencedDecl.id
+    }
+}
+
+function Get-MemberReceiver($Node, [string] $Name, [int] $Arguments) {
+    if ($Node.kind -cne 'CXXMemberCallExpr' -or $Node.inner.Count -ne ($Arguments + 1)) { return }
+    $member = $Node.inner[0]
+    if ($member.kind -ceq 'MemberExpr' -and !$member.isArrow -and
+        $member.name -ceq $Name -and $member.referencedMemberDecl -and $member.inner.Count -eq 1) {
+        Unwrap-Ast $member.inner[0] @('ImplicitCastExpr')
+    }
+}
+
+function Test-EraseBegin($Call, [string] $VectorId) {
+    $receiver = Get-DeclId (Get-MemberReceiver $Call 'erase' 1)
+    if (!$receiver -or $receiver -cne $VectorId) { return $false }
+    $iterator = Unwrap-Ast $Call.inner[1] @('ImplicitCastExpr', 'CXXConstructExpr', 'MaterializeTemporaryExpr')
+    (Get-DeclId (Get-MemberReceiver $iterator 'begin' 0)) -ceq $VectorId
+}
+
+function Get-VectorInitializer($Node) {
+    $ctor = Unwrap-Ast $Node @('ExprWithCleanups')
+    if ($ctor.kind -cne 'CXXConstructExpr' -or $ctor.inner.Count -ne 2 -or
+        $ctor.inner[1].kind -cne 'CXXDefaultArgExpr') { return }
+    $list = Unwrap-Ast $ctor.inner[0] @('CXXStdInitializerListExpr', 'MaterializeTemporaryExpr')
+    if ($list.kind -ceq 'InitListExpr' -and $list.inner.Count -eq 1) { $list.inner[0] }
+}
+
+function Convert-IntVectorMain($Body, [string] $Source) {
+    $vectorId = $null
+    $vectorType = $null
+    $elements = [System.Collections.Generic.List[string]]::new()
+    $pointers = @{}
+    $ir = [System.Collections.Generic.List[string]]::new()
+    $next = 0
+    $statements = @($Body.inner)
+    if (!$statements.Count -or $statements[-1].kind -cne 'ReturnStmt') { Unsupported }
+
+    for ($i = 0; $i -lt $statements.Count; $i++) {
+        $statement = Unwrap-Ast $statements[$i] @('ExprWithCleanups')
+        if ($statement.kind -ceq 'DeclStmt') {
+            $var = Get-ChildNode $statement 'VarDecl'
+            if (!$var -or $var.storageClass -or $var.tls -or $var.inner.Count -ne 1 -or
+                $var.name -cnotmatch '^[A-Za-z_][A-Za-z_0-9]*$') { Unsupported }
+            $init = $var.inner[0]
+            $type = Get-AstType $var
+            if (!$vectorId -and $type -cin @('std::vector<int>', 'std::vector<std::unique_ptr<int>>')) {
+                $vectorId = $var.id
+                $vectorType = $type
+                if ($type -ceq 'std::vector<int>') {
+                    if ((Get-VectorInitializer $init).kind -cne 'IntegerLiteral') { Unsupported }
+                    $ir.Add('alloc 0_buffer')
+                    $ir.Add('child 0_element 0_buffer')
+                } elseif ($init.kind -cne 'CXXConstructExpr' -or $init.inner.Count -ne 0) {
+                    Unsupported
+                }
+            } elseif ($type -ceq 'int *' -and $vectorId) {
+                if ($vectorType -ceq 'std::vector<int>') {
+                    if ($init.kind -cne 'UnaryOperator' -or $init.opcode -cne '&' -or
+                        $init.inner.Count -ne 1 -or
+                        (Get-DeclId (Get-MemberReceiver $init.inner[0] 'front' 0)) -cne $vectorId) {
+                        Unsupported
+                    }
+                    $target = '0_element'
+                } else {
+                    $access = Get-MemberReceiver $init 'get' 0
+                    if ($access.kind -cne 'CXXOperatorCallExpr' -or $access.inner.Count -ne 3 -or
+                        (Get-ChildNode $access.inner[0] 'DeclRefExpr').referencedDecl.name -cne 'operator[]' -or
+                        (Get-DeclId $access.inner[1]) -cne $vectorId) { Unsupported }
+                    $index = Unwrap-Ast $access.inner[2] @('ImplicitCastExpr')
+                    if ($index.kind -cne 'IntegerLiteral' -or $index.value -cnotmatch '^\d{1,8}$' -or
+                        [int]$index.value -ge $elements.Count) { Unsupported }
+                    $target = $elements[[int]$index.value]
+                }
+                $pointers[$var.id] = $var.name
+                $ir.Add("alias $($var.name) $target")
+            } else { Unsupported }
+        } elseif ($statement.kind -ceq 'CXXMemberCallExpr' -and $vectorId) {
+            $method = $statement.inner[0].name
+            if ($vectorType -ceq 'std::vector<std::unique_ptr<int>>') {
+                if ($method -ceq 'push_back' -and
+                    (Get-DeclId (Get-MemberReceiver $statement 'push_back' 1)) -ceq $vectorId) {
+                    $item = Get-ChildNode $statement.inner[1] 'CXXBindTemporaryExpr'
+                    if ($statement.inner[1].kind -cne 'MaterializeTemporaryExpr' -or
+                        !(Test-MakeUniqueInt $item $Source)) { Unsupported }
+                    $target = "0_pointee_$next"
+                    $next++
+                    $elements.Add($target)
+                    $ir.Add("alloc $target")
+                } elseif ($elements.Count -gt 0 -and (Test-EraseBegin $statement $vectorId)) {
+                    $ir.Add("free $($elements[0])")
+                    $elements.RemoveAt(0)
+                } else { Unsupported }
+            } else {
+                if ((Get-DeclId (Get-MemberReceiver $statement 'reserve' 1)) -cne $vectorId) {
+                    Unsupported
+                }
+                $arg = $statement.inner[1]
+                $grows = $arg.kind -ceq 'BinaryOperator' -and $arg.opcode -ceq '+' -and
+                    $arg.inner.Count -eq 2
+                if ($grows) {
+                    $one = Unwrap-Ast $arg.inner[1] @('ImplicitCastExpr')
+                    if ($one.kind -cne 'IntegerLiteral' -or $one.value -cne '1') { Unsupported }
+                    $arg = $arg.inner[0]
+                }
+                if ((Get-DeclId (Get-MemberReceiver $arg 'capacity' 0)) -cne $vectorId) { Unsupported }
+                if ($grows) {
+                    $ir.Add('free 0_buffer')
+                    $ir.Add('alloc 0_buffer')
+                    $ir.Add('child 0_element 0_buffer')
+                }
+            }
+        } elseif ($statement.kind -ceq 'ReturnStmt' -and $i -eq $statements.Count - 1) {
+            if ($statement.inner.Count -ne 1) { Unsupported }
+            $read = Get-ReadPointer $statement.inner[0] $pointers
+            if ($read) { $ir.Add("read $read") }
+            elseif ($statement.inner[0].kind -cne 'IntegerLiteral') { Unsupported }
+        } else { Unsupported }
+    }
+    $ir
+}
+
+function Test-StaticCall($Call, [string] $Function, [int] $Arguments, [string] $Source) {
+    if ($Call.kind -cne 'CallExpr' -or $Call.inner.Count -ne ($Arguments + 1)) { return $false }
+    $callee = Get-ChildNode $Call.inner[0] 'DeclRefExpr'
+    $begin = $callee.range.begin
+    $end = $callee.range.end
+    if ($callee.referencedDecl.kind -cne 'CXXMethodDecl' -or $null -eq $begin.offset -or
+        $null -eq $end.offset) { return $false }
+    $spelling = $Source.Substring($begin.offset, $end.offset + $end.tokLen - $begin.offset)
+    $spelling -ceq $Function
+}
+
+function Test-EnumValue($Node, [string] $Type, [string] $Value) {
+    $enum = Unwrap-Ast $Node @('ImplicitCastExpr')
+    $enum.kind -ceq 'DeclRefExpr' -and $enum.referencedDecl.kind -ceq 'EnumConstantDecl' -and
+        $enum.referencedDecl.name -ceq $Value -and (Get-AstType $enum) -ceq $Type
+}
+
+function Get-AddressedLocal($Node) {
+    if ($Node.kind -ceq 'UnaryOperator' -and $Node.opcode -ceq '&') {
+        Get-DeclId (Get-ChildNode $Node 'DeclRefExpr')
+    }
+}
+
+function Get-GuardedCapture($Guard) {
+    if ($Guard.kind -cne 'ImplicitCastExpr' -or $Guard.castKind -cne 'PointerToBoolean') { return }
+    $conversion = Get-ChildNode $Guard 'ImplicitCastExpr'
+    if ($conversion.castKind -cne 'UserDefinedConversion') { return }
+    $call = Get-ChildNode $conversion 'CXXMemberCallExpr'
+    Get-DeclId (Get-MemberReceiver $call 'operator QObject *' 0)
+}
+
+function Get-CallbackAccess($Call, [bool] $Guarded) {
+    if ($Call.kind -cne 'CXXMemberCallExpr' -or $Call.inner.Count -ne 1) { return }
+    $member = $Call.inner[0]
+    if ($member.kind -cne 'MemberExpr' -or $member.name -cne 'parent' -or !$member.isArrow -or
+        !$member.referencedMemberDecl -or $member.inner.Count -ne 1) { return }
+    $receiver = Unwrap-Ast $member.inner[0] @('ImplicitCastExpr')
+    if (!$Guarded) {
+        Get-DeclId $receiver
+    } elseif ($receiver.kind -ceq 'CXXOperatorCallExpr' -and $receiver.inner.Count -eq 2 -and
+        (Get-ChildNode $receiver.inner[0] 'DeclRefExpr').referencedDecl.name -ceq 'operator->') {
+        Get-DeclId $receiver.inner[1]
+    }
+}
+
+function Convert-QueuedCapture($Argument, $Pointers, $Guards) {
+    $lambda = Unwrap-Ast $Argument @('MaterializeTemporaryExpr', 'CXXBindTemporaryExpr')
+    if ($lambda.kind -cne 'LambdaExpr' -or $lambda.inner.Count -ne 3 -or
+        $lambda.inner[0].kind -cne 'CXXRecordDecl') { return }
+    $capture = $lambda.inner[1]
+    $body = $lambda.inner[2]
+    if ($body.kind -cne 'CompoundStmt' -or $body.inner.Count -ne 1) { return }
+    $call = $body.inner[0]
+    if ($capture.kind -ceq 'ImplicitCastExpr' -and $capture.castKind -ceq 'LValueToRValue') {
+        $id = Get-DeclId (Get-ChildNode $capture 'DeclRefExpr')
+        if ($id -and $Pointers[$id] -and (Get-CallbackAccess $call $false) -ceq $id) {
+            @{ mode = 'queue'; ptr = $Pointers[$id] }
+        }
+    } elseif ($capture.kind -ceq 'CXXConstructExpr' -and (Get-AstType $capture) -ceq 'QPointer<QObject>') {
+        $id = Get-DeclId (Unwrap-Ast $capture @('CXXConstructExpr', 'ImplicitCastExpr'))
+        if ($id -and $Guards[$id] -and $call.kind -ceq 'IfStmt' -and $call.inner.Count -eq 2 -and
+            (Get-GuardedCapture $call.inner[0]) -ceq $id -and
+            (Get-CallbackAccess $call.inner[1] $true) -ceq $id) {
+            @{ mode = 'queue-guarded'; ptr = $Guards[$id] }
+        }
+    }
+}
+
+function Convert-QtMain($Main, [string] $Source, [int] $HeaderLength, [string] $SourcePath,
+    [bool] $QtMode = $true, [bool] $EventMode = $false) {
     $begin = $Main.range.begin.offset
     $end = $Main.range.end
     if ($Main.kind -cne 'FunctionDecl' -or $Main.name -cne 'main' -or
@@ -78,20 +282,68 @@ function Convert-QtMain($Main, [string] $Source, [int] $HeaderLength, [string] $
     } else { Unsupported }
     if (!$body -or $body.inner.Count -eq 0 -or
         $body.inner[-1].kind -cne 'ReturnStmt') { Unsupported }
+    if (!$QtMode) {
+        Convert-IntVectorMain $body $Source
+        return
+    }
 
     $pointers = @{}
+    $stackObjects = @{}
+    $guards = @{}
+    $rawVector = $null
+    $rawVectorCount = 0
+    $application = $false
+    $pendingDelete = $null
+    $callbackContext = $null
+    $nextCallback = 0
     $ir = [System.Collections.Generic.List[string]]::new()
     $branchIndex = -1
     $otherChild = ''
     for ($i = 0; $i -lt $body.inner.Count; $i++) {
-        $statement = $body.inner[$i]
+        $statement = Unwrap-Ast $body.inner[$i] @('ExprWithCleanups')
         if ($statement.kind -ceq 'DeclStmt') {
             $var = Get-ChildNode $statement 'VarDecl'
-            if ($var.type.qualType -cne 'QObject *' -or $var.storageClass -or $var.tls -or
+            if (!$var -or $var.storageClass -or $var.tls -or
                 $var.inner.Count -ne 1 -or $var.name -cnotmatch '^[A-Za-z_][A-Za-z_0-9]*$') {
                 Unsupported
             }
             $init = $var.inner[0]
+            $type = Get-AstType $var
+            if ($type -ceq 'std::vector<QObject *>') {
+                $entry = Get-LocalName (Get-VectorInitializer $init) $pointers
+                if (!$entry -or $rawVector) { Unsupported }
+                $rawVector = $var.id
+                $rawVectorCount = 1
+                continue
+            }
+            if ($EventMode -and $type -ceq 'QCoreApplication') {
+                $argv = Get-ValueNode $init.inner[1]
+                if ($application -or $i -ne 0 -or !$argCount -or
+                    $init.kind -cne 'CXXConstructExpr' -or $init.inner.Count -ne 3 -or
+                    $init.inner[0].kind -cne 'DeclRefExpr' -or
+                    $init.inner[0].referencedDecl.id -cne $argCount.id -or
+                    $argv.kind -cne 'DeclRefExpr' -or
+                    $argv.referencedDecl.id -cne $Main.inner[1].id -or
+                    $init.inner[2].kind -cne 'CXXDefaultArgExpr') { Unsupported }
+                $application = $true
+                continue
+            }
+            if ($EventMode -and $type -ceq 'QObject') {
+                if (!$application -or $init.kind -cne 'CXXConstructExpr' -or
+                    !(Get-ChildNode $init 'CXXDefaultArgExpr')) { Unsupported }
+                $stackObjects[$var.id] = $var.name
+                $ir.Add("alloc $($var.name)")
+                continue
+            }
+            if ($EventMode -and $type -ceq 'QPointer<QObject>') {
+                $ctor = Unwrap-Ast $init @('ImplicitCastExpr', 'ExprWithCleanups')
+                if ($ctor.kind -cne 'CXXConstructExpr' -or $ctor.inner.Count -ne 1) { Unsupported }
+                $target = Get-LocalName $ctor.inner[0] $pointers
+                if (!$target) { Unsupported }
+                $guards[$var.id] = $target
+                continue
+            }
+            if ($type -cne 'QObject *') { Unsupported }
             if ($init.kind -ceq 'CXXNewExpr' -and !$init.isArray -and !$init.isPlacement -and
                 $init.type.qualType -ceq 'QObject *') {
                 $ctor = Get-ChildNode $init 'CXXConstructExpr'
@@ -123,11 +375,17 @@ function Convert-QtMain($Main, [string] $Source, [int] $HeaderLength, [string] $
             }
             $pointers[$var.id] = $var.name
         } elseif ($statement.kind -ceq 'CXXDeleteExpr') {
+            if ($pendingDelete) { Unsupported }
             $ptr = Get-FreePointer $statement $pointers
             if (!$ptr) { Unsupported }
             $location = Format-QtLocation $statement $Source $SourcePath
             $ir.Add("free $ptr$location")
         } elseif ($statement.kind -ceq 'CXXMemberCallExpr') {
+            if ($rawVector -and (Test-EraseBegin $statement $rawVector)) {
+                if (!$rawVectorCount) { Unsupported }
+                $rawVectorCount--
+                continue
+            }
             $member = $statement.inner[0]
             if ($member.kind -cne 'MemberExpr' -or !$member.isArrow -or
                 !$member.referencedMemberDecl -or $member.inner.Count -ne 1) { Unsupported }
@@ -140,6 +398,10 @@ function Convert-QtMain($Main, [string] $Source, [int] $HeaderLength, [string] $
             if ($member.name -ceq 'parent' -and $statement.inner.Count -eq 1) {
                 $location = Format-QtLocation $statement $Source $SourcePath
                 $ir.Add("read $ptr$location")
+            } elseif ($member.name -ceq 'deleteLater' -and $statement.inner.Count -eq 1 -and $application) {
+                if ($pendingDelete) { Unsupported }
+                $pendingDelete = $ptr
+                $ir.Add("schedule-delete $ptr")
             } elseif ($member.name -ceq 'setParent' -and $statement.inner.Count -eq 2) {
                 $arg = $statement.inner[1]
                 if (Test-NullPointer $arg) {
@@ -150,11 +412,35 @@ function Convert-QtMain($Main, [string] $Source, [int] $HeaderLength, [string] $
                     $ir.Add("set-parent $ptr $parent")
                 }
             } else { Unsupported }
+        } elseif ($application -and
+            (Test-StaticCall $statement 'QMetaObject::invokeMethod' 3 $Source)) {
+            $context = Get-AddressedLocal $statement.inner[1]
+            $capture = Convert-QueuedCapture $statement.inner[2] $pointers $guards
+            if (!$context -or !$stackObjects[$context] -or $callbackContext -or $pendingDelete -or
+                !$capture -or !(Test-EnumValue $statement.inner[3] 'Qt::ConnectionType' 'QueuedConnection')) {
+                Unsupported
+            }
+            $callbackContext = $context
+            $ir.Add("$($capture.mode) 0_callback_$nextCallback $($stackObjects[$context]) $($capture.ptr)")
+        } elseif ($application -and
+            (Test-StaticCall $statement 'QCoreApplication::sendPostedEvents' 2 $Source)) {
+            if ((Test-NullPointer $statement.inner[1]) -and
+                (Test-EnumValue $statement.inner[2] 'QEvent::Type' 'DeferredDelete') -and $pendingDelete) {
+                $location = Format-QtLocation $statement $Source $SourcePath
+                $ir.Add("deliver-delete $pendingDelete$location")
+                $pendingDelete = $null
+            } elseif ($callbackContext -and (Get-AddressedLocal $statement.inner[1]) -ceq $callbackContext -and
+                (Test-EnumValue $statement.inner[2] 'QEvent::Type' 'MetaCall')) {
+                $ir.Add("invoke 0_callback_$nextCallback")
+                $nextCallback++
+                $callbackContext = $null
+            } else { Unsupported }
         } elseif ($statement.kind -cne 'ReturnStmt' -or $i -ne $body.inner.Count - 1 -or
             !(Get-ChildNode $statement 'IntegerLiteral')) {
             Unsupported
         }
     }
+    if ($callbackContext -or $pendingDelete) { Unsupported }
     $ir
     if ($branchIndex -ge 0) {
         '---'
@@ -284,31 +570,38 @@ function Expand-Block($Block, [bool] $InsideLoop = $false) {
 $source = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path).Path)
 # Allow one leading header for the selected subset.
 $memoryHeader = '\A[ \t]*#[ \t]*include[ \t]+<memory>[ \t]*\r?\n(?:[ \t]*#[ \t]*include[ \t]+<utility>[ \t]*\r?\n)?'
-$qtHeader = '\A[ \t]*#[ \t]*include[ \t]+<QObject>[ \t]*\r?\n'
-$hasMemory = $source -cmatch $memoryHeader
-$hasQt = $source -cmatch $qtHeader
-$headerPattern = if ($hasQt) { $qtHeader } else { $memoryHeader }
+$qtHeader = '\A[ \t]*#[ \t]*include[ \t]+<QObject>[ \t]*\r?\n(?:[ \t]*#[ \t]*include[ \t]+<vector>[ \t]*\r?\n)?'
+$eventHeader = '\A#include <QCoreApplication>\r?\n#include <QEvent>\r?\n(?:#include <QMetaObject>\r?\n)?#include <QObject>\r?\n(?:#include <QPointer>\r?\n)?'
+$vectorHeader = '\A(?:#include <memory>\r?\n)?#include <vector>\r?\n'
+$hasEvent = $source -cmatch $eventHeader
+$hasVector = $source -cmatch $vectorHeader
+$hasMemory = !$hasVector -and $source -cmatch $memoryHeader
+$hasQt = $hasEvent -or $source -cmatch $qtHeader
+$headerPattern = if ($hasEvent) { $eventHeader } elseif ($hasQt) { $qtHeader }
+    elseif ($hasVector) { $vectorHeader } else { $memoryHeader }
 if (($SourceLocations -and (!$hasQt -or $Path -match '[\x00-\x1f\x7f]')) -or
-    (($hasMemory -or $hasQt) -and $Effects) -or
+    (($hasMemory -or $hasQt -or $hasVector) -and $Effects) -or
     ($source -creplace $headerPattern, '') -cmatch '[^\x09\x0a\x0d\x20-\x7e]|[#\\]|%:|\?\?') {
     Unsupported
 }
 
 $compiler = (Get-Command $Clang -CommandType Application -TotalCount 1).Source
-if ($hasQt) {
-    if (!$QtInclude) { Unsupported }
-    $headerLength = [regex]::Match($source, $qtHeader).Length
-    $compilerArgs = @(
-        '--driver-mode=g++', '-std=c++17', '-I', $QtInclude, '-I', (Join-Path $QtInclude 'QtCore'),
-        '-fsyntax-only', '-Xclang', '-ast-dump=json', '-Xclang', '-ast-dump-filter=main', '-x', 'c++', '-'
-    )
+if ($hasQt -or $hasVector) {
+    $headerLength = [regex]::Match($source, $headerPattern).Length
+    $compilerArgs = @('--driver-mode=g++', '-std=c++17')
+    if ($hasQt) {
+        if (!$QtInclude) { Unsupported }
+        $compilerArgs += @('-I', $QtInclude, '-I', (Join-Path $QtInclude 'QtCore'))
+    }
+    $compilerArgs += @('-fsyntax-only', '-Xclang', '-ast-dump=json',
+        '-Xclang', '-ast-dump-filter=main', '-x', 'c++', '-')
     $json = $source | & $compiler @compilerArgs
     if ($LASTEXITCODE -ne 0 -or !$json) { Unsupported }
     # The filtered dump emits one unindented JSON object per matching declaration.
     # Only accept a primary-source main spanning the input after the include.
     $declarations = ($json -join [char]10) -csplit '(?m)(?=^\{)'
     $main = $declarations[-1] | ConvertFrom-Json
-    Convert-QtMain $main $source $headerLength $Path
+    Convert-QtMain $main $source $headerLength $Path $hasQt $hasEvent
     return
 }
 $json = $source | & $compiler --driver-mode=g++ -std=c++17 -fsyntax-only -Xclang -ast-dump=json -x c++ -

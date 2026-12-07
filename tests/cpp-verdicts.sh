@@ -8,7 +8,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 check_verdict() {
     local example=$1 expected_translation=$2 expected_verdict=$3 expected_exit=$4
     shift 4
-    local ir="$scratch/$example.ir" translation_exit=0 verdict_exit=0 verdict
+    local ir="$scratch/${example##*/}.ir" translation_exit=0 verdict_exit=0 verdict
     local checker_args=()
     if [[ ${1:-} == paths ]]; then
         checker_args=(--paths)
@@ -50,6 +50,10 @@ check_verdict unique-ptr-move-safe 0 PASS 0
 check_verdict unique-ptr-move-unsafe 0 FAIL 1
 check_verdict unique-ptr-loop-safe 0 PASS 0
 check_verdict unique-ptr-loop-unsafe 0 FAIL 1
+for operation in vector-owning-erase vector-reserve; do
+    check_verdict "lifetime-comparison/$operation-safe" 0 PASS 0
+    check_verdict "lifetime-comparison/$operation-unsafe" 0 FAIL 1
+done
 
 sed '/auto b = std::move(a);/a\    a = std::move(b);' \
     examples/unique-ptr-move-safe.cpp > "$scratch/move-assignment.cpp"
@@ -68,6 +72,10 @@ if [[ -n ${QT_INCLUDE:-} ]]; then
     check_verdict qobject-deferred 2 UNKNOWN 2 -QtInclude "$QT_INCLUDE"
     check_verdict qobject-choice-safe 0 PASS 0 paths -QtInclude "$QT_INCLUDE"
     check_verdict qobject-choice-unsafe 0 FAIL 1 paths -QtInclude "$QT_INCLUDE"
+    for operation in vector-raw-erase deferred-delete callback-capture; do
+        check_verdict "lifetime-comparison/$operation-safe" 0 PASS 0 -QtInclude "$QT_INCLUDE"
+        check_verdict "lifetime-comparison/$operation-unsafe" 0 FAIL 1 -QtInclude "$QT_INCLUDE"
+    done
 
     awk '/^---$/ { second = 1; next } { print > (second ? right : left) }' \
         left="$scratch/left.ir" right="$scratch/right.ir" "$scratch/qobject-choice-unsafe.ir"

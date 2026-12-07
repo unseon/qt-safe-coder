@@ -1,0 +1,4 @@
+alloc object
+schedule-delete object
+read object
+deliver-delete object

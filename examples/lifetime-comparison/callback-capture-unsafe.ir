@@ -1,0 +1,6 @@
+alloc context
+alloc object
+alias captured object
+queue 0_callback_0 context captured
+free object
+invoke 0_callback_0

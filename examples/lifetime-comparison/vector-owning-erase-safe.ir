@@ -1,0 +1,5 @@
+alloc 0_pointee_0
+alloc 0_pointee_1
+alias borrowed 0_pointee_1
+free 0_pointee_0
+read borrowed

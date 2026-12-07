@@ -196,3 +196,27 @@ for source in examples/{unique-ptr-move,unique-ptr-loop,qobject-choice}-{safe,un
     cat "$scratch/$name.clang.log" "$scratch/$name.gcc.log"
 done
 ```
+
+## Container and event probes
+
+The five remaining fixture pairs are exploratory coverage probes. Clang
+19.1.7 with default checks and GCC 14.2.0 with `-O0 -fanalyzer` analyzed the
+same ten sources with Qt 6.8.2 headers. Each pair includes a safe control and
+a potential UAF labeled by the lifetime effect under test.
+
+| Case | API and lifetime rule under test | C++ sources | Clang Static Analyzer | GCC `-fanalyzer` | Qt Safe Coder from source |
+| --- | --- | --- | --- | --- | --- |
+| Raw pointer erase and parent destruction | **Standard C++ + Qt Core.** `std::vector<QObject*>::erase()` removes the pointer. Destroying the Qt parent ends the child's lifetime. The read moves from before to after parent destruction. | [Safe](../examples/lifetime-comparison/vector-raw-erase-safe.cpp) · [Unsafe](../examples/lifetime-comparison/vector-raw-erase-unsafe.cpp) | 🔴 UAF missed (no warnings) | 🔴 UAF missed (no warnings) | 🟢 Safe `PASS (0)`, unsafe `FAIL (1)` |
+| Owning vector element erase | **Standard C++.** `std::vector<std::unique_ptr<int>>::erase()` destroys the removed element's pointee. The safe case borrows the remaining element's pointee. | [Safe](../examples/lifetime-comparison/vector-owning-erase-safe.cpp) · [Unsafe](../examples/lifetime-comparison/vector-owning-erase-unsafe.cpp) | 🔴 UAF missed (no warnings) | 🔴 UAF missed (no warnings) | 🟢 Safe `PASS (0)`, unsafe `FAIL (1)` |
+| Vector reserve | **Standard C++.** Reserving the current capacity of a `std::vector<int>` preserves the existing element pointer. Reserving `capacity() + 1` reallocates on normal completion and invalidates that pointer. | [Safe](../examples/lifetime-comparison/vector-reserve-safe.cpp) · [Unsafe](../examples/lifetime-comparison/vector-reserve-unsafe.cpp) | 🔴 UAF missed (no warnings) | 🔴 UAF missed (no warnings) | 🟢 Safe `PASS (0)`, unsafe `FAIL (1)` |
+| Deferred deletion | **Qt Core.** `QObject::deleteLater()` schedules destruction. The read moves from before to after `QCoreApplication::sendPostedEvents(..., QEvent::DeferredDelete)`. | [Safe](../examples/lifetime-comparison/deferred-delete-safe.cpp) · [Unsafe](../examples/lifetime-comparison/deferred-delete-unsafe.cpp) | 🔴 UAF missed (no warnings) | 🔴 UAF missed (no warnings) | 🟢 Safe `PASS (0)`, unsafe `FAIL (1)` |
+| Queued callback capture | **Qt Core.** A queued `QMetaObject::invokeMethod()` runs on a surviving context after the captured object is destroyed. The safe lambda checks a `QPointer`. The unsafe lambda dereferences a raw pointer. | [Safe](../examples/lifetime-comparison/callback-capture-safe.cpp) · [Unsafe](../examples/lifetime-comparison/callback-capture-unsafe.cpp) | 🔴 UAF missed (no warnings) | 🔴 UAF missed (no warnings) | 🟢 Guarded `PASS (0)`, unguarded `FAIL (1)` |
+
+The set contains two standard C++ pairs, two Qt Core pairs, and one mixed pair.
+Clang and GCC reported no UAFs on these five pairs. Qt Safe Coder detected
+all five labeled UAFs from the source with the restricted frontend and
+returned PASS for all five controls. The source-level runs compare generated
+IR with reference IR. These probes have their own fixture set and are
+reported separately from the earlier baseline. See the [lowering and
+reproduction guide](lifetime-ir-lowering.md) for the AST shapes, supported
+forms, and commands for all ten inputs.
