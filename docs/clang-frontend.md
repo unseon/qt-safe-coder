@@ -115,6 +115,24 @@ the replacement parent, and `UNKNOWN` for deferred deletion. The [separate
 runtime example](../examples/qobject-reparent.cpp) observes the corresponding
 synchronous lifetime events with `QPointer`.
 
+### Explain a verdict
+
+For the Qt subset, pass `-SourceLocations` to annotate IR reads and frees
+with the C++ source file and line. `--explain` reports the first failed
+instruction on stderr and, for a read after destruction, the earlier free
+that ended the object's lifetime.
+
+```sh
+pwsh -NoProfile -File ./Translate-Cpp.ps1 examples/qobject-reparent-unsafe.cpp \
+    -QtInclude "$QT_INCLUDE" -SourceLocations > translated.ir
+lake exe qt-safe-coder --explain translated.ir
+```
+
+In this example the two locations are the read on line 14 and the free of
+the owning ancestor on line 13. The verdict remains `FAIL` on stdout with
+exit status 1. For unannotated IR, the checker displays IR file and line
+numbers. `--explain` applies to a single straight-line IR file.
+
 ## One branch, two paths
 
 [`conditional-free.cpp`](../examples/conditional-free.cpp) uses a single `if (argc > 1) delete p;` before reading through the alias `q`. The supported branch form is one comparison of the first argument of `main` with an integer literal using `>`, followed by a scalar delete and no `else`.

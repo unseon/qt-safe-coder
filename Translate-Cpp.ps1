@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory)] [string] $Path,
     [string] $Clang = 'clang',
     [switch] $Effects,
-    [string] $QtInclude
+    [string] $QtInclude,
+    [switch] $SourceLocations
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,7 +52,14 @@ function Test-NullPointer($Node) {
         [bool](Get-ChildNode $Node 'CXXNullPtrLiteralExpr')
 }
 
-function Convert-QtMain($Main, [string] $Source, [int] $HeaderLength) {
+function Format-QtLocation($Statement, [string] $Source, [string] $SourcePath) {
+    $offset = $Statement.range.begin.offset
+    if (!$SourceLocations -or $null -eq $offset) { return '' }
+    $line = [regex]::Matches($Source.Substring(0, $offset), '\n').Count + 1
+    ([string][char]9) + "# source ${SourcePath}:$line"
+}
+
+function Convert-QtMain($Main, [string] $Source, [int] $HeaderLength, [string] $SourcePath) {
     $begin = $Main.range.begin.offset
     $end = $Main.range.end
     if ($Main.kind -cne 'FunctionDecl' -or $Main.name -cne 'main' -or
@@ -96,7 +104,8 @@ function Convert-QtMain($Main, [string] $Source, [int] $HeaderLength) {
         } elseif ($statement.kind -ceq 'CXXDeleteExpr') {
             $ptr = Get-FreePointer $statement $pointers
             if (!$ptr) { Unsupported }
-            $ir.Add("free $ptr")
+            $location = Format-QtLocation $statement $Source $SourcePath
+            $ir.Add("free $ptr$location")
         } elseif ($statement.kind -ceq 'CXXMemberCallExpr') {
             $member = $statement.inner[0]
             if ($member.kind -cne 'MemberExpr' -or !$member.isArrow -or
@@ -108,7 +117,8 @@ function Convert-QtMain($Main, [string] $Source, [int] $HeaderLength) {
             $ptr = Get-LocalName $receiver $pointers
             if (!$ptr) { Unsupported }
             if ($member.name -ceq 'parent' -and $statement.inner.Count -eq 1) {
-                $ir.Add("read $ptr")
+                $location = Format-QtLocation $statement $Source $SourcePath
+                $ir.Add("read $ptr$location")
             } elseif ($member.name -ceq 'setParent' -and $statement.inner.Count -eq 2) {
                 $arg = $statement.inner[1]
                 if (Test-NullPointer $arg) {
@@ -200,7 +210,8 @@ $qtHeader = '\A[ \t]*#[ \t]*include[ \t]+<QObject>[ \t]*\r?\n'
 $hasMemory = $source -cmatch $memoryHeader
 $hasQt = $source -cmatch $qtHeader
 $headerPattern = if ($hasQt) { $qtHeader } else { $memoryHeader }
-if ((($hasMemory -or $hasQt) -and $Effects) -or
+if (($SourceLocations -and (!$hasQt -or $Path -match '[\x00-\x1f\x7f]')) -or
+    (($hasMemory -or $hasQt) -and $Effects) -or
     ($source -creplace $headerPattern, '') -cmatch '[^\x09\x0a\x0d\x20-\x7e]|[#\\]|%:|\?\?') {
     Unsupported
 }
@@ -219,7 +230,7 @@ if ($hasQt) {
     # Only accept a primary-source main spanning the input after the include.
     $declarations = ($json -join [char]10) -csplit '(?m)(?=^\{)'
     $main = $declarations[-1] | ConvertFrom-Json
-    Convert-QtMain $main $source $headerLength
+    Convert-QtMain $main $source $headerLength $Path
     return
 }
 $json = $source | & $compiler --driver-mode=g++ -std=c++17 -fsyntax-only -Xclang -ast-dump=json -x c++ -

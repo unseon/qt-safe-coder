@@ -46,4 +46,20 @@ if [[ -n ${QT_INCLUDE:-} ]]; then
     check_verdict qobject-detach 0 PASS 0 -QtInclude "$QT_INCLUDE"
     check_verdict qobject-reparent-unsafe 0 FAIL 1 -QtInclude "$QT_INCLUDE"
     check_verdict qobject-deferred 2 UNKNOWN 2 -QtInclude "$QT_INCLUDE"
+
+    source=examples/qobject-reparent-unsafe.cpp
+    annotated_ir="$scratch/qobject-locations.ir"
+    pwsh -NoProfile -File ./Translate-Cpp.ps1 "$source" -QtInclude "$QT_INCLUDE" \
+        -SourceLocations > "$annotated_ir"
+    exit_code=0
+    verdict=$(lake exe qt-safe-coder --explain "$annotated_ir" 2>"$scratch/explanation") ||
+        exit_code=$?
+    [[ $verdict == FAIL && $exit_code == 1 ]]
+    diff -u - "$scratch/explanation" <<'EXPECTED'
+examples/qobject-reparent-unsafe.cpp:14: read through 'borrowed' after the object's lifetime ended
+examples/qobject-reparent-unsafe.cpp:13: owning ancestor freed through 'replacement' here
+EXPECTED
+    exit_code=0
+    verdict=$(lake exe qt-safe-coder "$annotated_ir" 2>"$scratch/plain") || exit_code=$?
+    [[ $verdict == FAIL && $exit_code == 1 && ! -s "$scratch/plain" ]]
 fi

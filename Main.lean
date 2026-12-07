@@ -6,7 +6,13 @@ def lineWords (line : String) : List String :=
   let words := ((line.replace "\t" " ").splitOn " ").map String.trim
   words.filter (! ·.isEmpty)
 
+def splitSourceLocation (line : String) : String × Option String :=
+  match line.splitOn "\t# source " with
+  | [code, source] => (code, some source.trim)
+  | _ => (line, none)
+
 def parseLine (line : String) : Option Instr :=
+  let (line, _) := splitSourceLocation line
   match lineWords line with
   | [] => none
   | ["alloc", dst] => some (.alloc dst)
@@ -50,9 +56,60 @@ def report (verdict : Verdict) : IO UInt32 := do
   | .fail => 1
   | .unknown => 2
 
+structure LocatedInstr where
+  instr : Instr
+  location : String
+  code : String
+
+structure Destruction where
+  obj : Nat
+  location : String
+  ptr : String
+  ancestors : Nat → List Nat
+
+def checkExplained (instructions : List LocatedInstr) (s : State)
+    (destructions : List Destruction) : Verdict × List String :=
+  match instructions with
+  | [] => (.pass, [])
+  | entry :: rest =>
+    match checkStep s entry.instr with
+    | .ok next =>
+      let destructions := match entry.instr with
+        | .free ptr =>
+          match s.env ptr with
+          | some obj => ⟨obj, entry.location, ptr, s.ancestors⟩ :: destructions
+          | none => destructions
+        | _ => destructions
+      checkExplained rest next destructions
+    | .error .fail =>
+      match entry.instr with
+      | .read ptr =>
+        let problem := s!"{entry.location}: read through '{ptr}' after the object's lifetime ended"
+        let cause := do
+          let obj ← s.env ptr
+          let event ← destructions.find? (fun (event : Destruction) =>
+            event.obj == obj || (event.ancestors obj).contains event.obj)
+          let relation := if event.obj == obj then "object" else "owning ancestor"
+          some s!"{event.location}: {relation} freed through '{event.ptr}' here"
+        (.fail, problem :: cause.toList)
+      | _ => (.fail, [s!"{entry.location}: check failed at '{entry.code}'"])
+    | .error verdict => (verdict, [s!"{entry.location}: could not check '{entry.code}'"])
+
+def explainFile (path contents : String) : IO UInt32 := do
+  let instructions := (contents.splitOn "\n").zipIdx.filterMap fun (line, idx) => do
+    let (code, source) := splitSourceLocation line
+    let instr ← parseLine line
+    let location := (source.filter (! ·.isEmpty)).getD s!"{path}:{idx + 1}"
+    some (LocatedInstr.mk instr location code.trim)
+  let (verdict, diagnostics) := checkExplained instructions initial []
+  for diagnostic in diagnostics do
+    IO.eprintln diagnostic
+  report verdict
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | [path] => report (check (parseProgram (← IO.FS.readFile path)))
+  | ["--explain", path] => explainFile path (← IO.FS.readFile path)
   | ["--paths", path] => report (checkPathFile (← IO.FS.readFile path))
   | ["--effects", path] => report (checkEffectFile (← IO.FS.readFile path) [])
   | ["--effects", path, summaryPath] =>
@@ -60,5 +117,5 @@ def main (args : List String) : IO UInt32 := do
     | some summaries => report (checkEffectFile (← IO.FS.readFile path) summaries)
     | none => report .unknown
   | _ =>
-    IO.eprintln "Usage: qt-safe-coder [--paths | --effects] <program.ir> [summaries]"
+    IO.eprintln "Usage: qt-safe-coder [--explain | --paths | --effects] <program.ir> [summaries]"
     return 64
