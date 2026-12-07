@@ -140,4 +140,42 @@ theorem checkPaths_sound (accepted : checkPaths paths = .pass) (member : path �
       exact check_sound (of_decide_eq_true ((List.all_eq_true.mp passed) path member))
     · contradiction
 
+inductive CallEffect where
+  | preservesLiveness
+  | mayFree
+  deriving DecidableEq, Repr
+
+inductive EffectInstr where
+  | base (instr : Instr)
+  | mayFree (ptr : String)
+  | call (callee ptr : String)
+  deriving Repr
+
+abbrev CallSummaries := List (String × CallEffect)
+
+-- In this checker, a live bit represents definite liveness. A possible
+-- free clears the bit for the object, including reads through its aliases.
+def checkEffectStep (summaries : CallSummaries) (s : State) :
+    EffectInstr → Except Verdict State
+  | .base instr => checkStep s instr
+  | .mayFree ptr =>
+    match s.env ptr with
+    | some obj => .ok (setLive s obj false)
+    | none => .error .unknown
+  | .call callee ptr =>
+    match summaries.lookup callee, s.env ptr with
+    | some .preservesLiveness, some _ => .ok s
+    | some .mayFree, some obj => .ok (setLive s obj false)
+    | _, _ => .error .unknown
+
+def checkEffectsFrom (summaries : CallSummaries) (s : State) : List EffectInstr → Verdict
+  | [] => .pass
+  | instr :: rest =>
+    match checkEffectStep summaries s instr with
+    | .ok next => checkEffectsFrom summaries next rest
+    | .error verdict => verdict
+
+def checkEffects (summaries : CallSummaries) (program : List EffectInstr) : Verdict :=
+  checkEffectsFrom summaries initial program
+
 end QtSafeCoder

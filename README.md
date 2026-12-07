@@ -115,6 +115,37 @@ lake exe qt-safe-coder --paths translated.paths.ir
 
 Verified on Windows x64 with Clang 15.0.1 and Lean 4.19.0. The frontend output matched [the two-path fixture](examples/conditional-free.paths.ir). The individual paths returned PASS (0) and FAIL (1), and the combined result was FAIL (1).
 
+#### Shared suffixes and function summaries
+
+The frontend's `-Effects` mode translates the conditional free to one
+[`may-free p` instruction](examples/conditional-free.effects.ir), followed by a
+single `read q`. The checker tracks definite liveness by object ID. A possible
+free clears definite liveness for the object, so a later read through any alias
+fails the check. In this mode FAIL means the read lacks a definite liveness
+guarantee. The checker can conservatively flag a read on an infeasible path.
+
+This mode also translates a direct call to an external `void(int*)` declaration
+as `call <name> <pointer>`. A supplied summary is either `preserve <name>` or
+`may-free <name>`. Both summaries assume the function affects no other caller
+object or binding. A missing, duplicate, or malformed summary yields UNKNOWN
+when required for checking. The summary models caller-visible lifetime effects.
+It has to be supplied and validated separately from the caller analysis.
+
+[`summary-caller.cpp`](examples/summary-caller.cpp) calls a function defined in
+[`summary-callee.cpp`](examples/summary-callee.cpp), then reads through an alias.
+With the [supplied summary](examples/summary-callee.effects) the checker returns
+FAIL (1). Omitting the summary file returns UNKNOWN (2).
+
+```powershell
+pwsh -NoProfile -File ./Translate-Cpp.ps1 examples/summary-caller.cpp -Effects |
+    Set-Content -Encoding ascii translated.effects.ir
+lake exe qt-safe-coder --effects translated.effects.ir examples/summary-callee.effects
+```
+
+The effects checker and the supplied function summaries are experimental.
+The machine-checked soundness theorems cover the straight-line and explicit-path
+checkers. Summary inference and full interprocedural analysis remain future work.
+
 ## Vision
 
 Combine AI-assisted development with mathematically grounded safety checks, while preserving the existing C++ compiler, SDK, and application runtime.
