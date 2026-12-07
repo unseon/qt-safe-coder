@@ -24,12 +24,13 @@ counts below are the sizes of the Juliet categories planned for evaluation.
 
 | Priority | Weakness and Juliet case count | Verification work |
 | --- | --- | --- |
-| 1 | CWE-415 Double free (962) | Reuse allocation identity, alias tracking, and liveness. Distinguish freeing an already released allocation from an unresolved free, which currently yields `UNKNOWN`. |
-| 2 | CWE-762 Mismatched memory management routines (3,564), CWE-761 Free of a pointer outside the start of a buffer (576), CWE-590 Free of memory not on the heap (2,680) | Track allocation origin, release API, and the pointer's offset from the allocation base. |
-| 3 | CWE-476 Null pointer dereference (348) | Represent known null pointers and carry null-check results to the access along each path. |
-| 4 | CWE-126 Buffer over-read (1,452), CWE-127 Buffer under-read (2,048), CWE-124 Buffer underwrite (2,048) | Model allocation extent, pointer offset, and access width in the IR. Prove and check the bounds rule. |
-| 5 | CWE-121 Stack-based buffer overflow (4,968), CWE-122 Heap-based buffer overflow (5,922) | Apply the bounds model to string copies, length calculations, and supported library calls. |
-| 6 | CWE-457 Use of an uninitialized variable (948), CWE-680 Integer overflow to buffer overflow (576) | Track initialization and the effect of integer arithmetic on allocation sizes. |
+| 1 | CWE-416 Use-after-free (459) | **Completed.** All 459 Juliet `good`/`bad` pairs matched their expected verdicts. Retain these cases as the UAF regression baseline. |
+| 2 | CWE-415 Double free (962) | Reuse allocation identity, alias tracking, and liveness. Distinguish freeing an already released allocation from an unresolved free, which currently yields `UNKNOWN`. |
+| 3 | CWE-762 Mismatched memory management routines (3,564), CWE-761 Free of a pointer outside the start of a buffer (576), CWE-590 Free of memory not on the heap (2,680) | Track allocation origin, release API, and the pointer's offset from the allocation base. |
+| 4 | CWE-476 Null pointer dereference (348) | Represent known null pointers and carry null-check results to the access along each path. |
+| 5 | CWE-126 Buffer over-read (1,452), CWE-127 Buffer under-read (2,048), CWE-124 Buffer underwrite (2,048) | Model allocation extent, pointer offset, and access width in the IR. Prove and check the bounds rule. |
+| 6 | CWE-121 Stack-based buffer overflow (4,968), CWE-122 Heap-based buffer overflow (5,922) | Apply the bounds model to string copies, length calculations, and supported library calls. |
+| 7 | CWE-457 Use of an uninitialized variable (948), CWE-680 Integer overflow to buffer overflow (576) | Track initialization and the effect of integer arithmetic on allocation sizes. |
 
 For each target, record the expected and observed entry verdicts, coverage
 gaps, and any regressions on the UAF baseline. CWE-401 memory leaks
