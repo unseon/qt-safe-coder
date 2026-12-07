@@ -61,7 +61,10 @@ for the public dataset, file-level diagnostics, and reproduction commands.
 
 ## CWE verification roadmap
 
-| Order | Weakness | Status or next verification work |
+The goal is memory safety and data-race freedom comparable to safe Rust
+for a documented subset of C++ and Qt.
+
+| Order | Weakness or verification area | Status or verification work |
 | ---: | --- | --- |
 | 1 | CWE-416 Use-after-free | Benchmarked. All 459 Juliet case pairs matched their expected verdicts. |
 | 2 | [CWE-415 Double free](docs/juliet-double-free.md) | Benchmarked. Detected 928 of 962 bad entries (96.5%). The other 34 were inconclusive. |
@@ -69,37 +72,21 @@ for the public dataset, file-level diagnostics, and reproduction commands.
 | 4 | CWE-761 Free of a pointer outside the start of a buffer | Planned. Track the pointer's offset from the allocation base. |
 | 5 | CWE-590 Free of memory not on the heap | Planned. Track whether a pointer refers to heap, stack, or static storage. |
 | 6 | CWE-476 Null pointer dereference | Planned. Carry null-check results along each path. |
-
-### Additional CWE targets
-
-| Area | CWE targets | Verification work |
-| --- | --- | --- |
-| Bounds | CWE-125 out-of-bounds read and CWE-787 out-of-bounds write | Track allocation size, pointer offset, and access width. Start with Juliet CWE-126, CWE-127, and CWE-124, then cover stack and heap buffer overflows (CWE-121 and CWE-122). |
-| Initialization | CWE-457 uninitialized variable and CWE-908 uninitialized resource | Track whether each read is preceded by initialization on every reachable path. Start with CWE-457. |
-| Allocation size arithmetic | CWE-190 integer overflow, CWE-131 incorrect buffer size, and CWE-680 integer overflow to buffer overflow | Check size calculations, narrowing conversions, and overflow before allocation and indexing. |
-| Type confusion | CWE-704 incorrect type conversion and CWE-843 access through an incompatible type | Check casts, alignment, active union members, and the types that may legally access an object. |
-| Data races | CWE-362 race condition and CWE-820 missing synchronization | Model shared-memory reads and writes and the ordering provided by mutexes and thread joins. Start with standard C++ and POSIX threads. |
+| 7 | **Array bounds** — CWE-125 out-of-bounds read, CWE-787 out-of-bounds write | Check that the full byte range of every access stays within the allocation. Start with Juliet CWE-126 (buffer over-read), CWE-127 (buffer under-read), and CWE-124 (buffer underwrite), then cover CWE-121 and CWE-122 (stack and heap buffer overflows). |
+| 8 | **Initialization** — CWE-457 use of an uninitialized variable, CWE-908 use of an uninitialized resource | Verify that the necessary initialization precedes each read on every reachable path. Start with CWE-457. |
+| 9 | **Data races** — CWE-362 race condition, CWE-820 missing synchronization | Check that conflicting accesses to the same memory by different threads are ordered by synchronization when at least one is a write and at least one is non-atomic. Start with standard C++ and POSIX mutexes and thread joins, then cover atomics, thread transfer, and Qt thread affinity. |
+| 10 | **Allocation size arithmetic** — CWE-190 integer overflow, CWE-131 incorrect buffer size, CWE-680 integer overflow to buffer overflow | Check size calculations, narrowing conversions, and overflow before allocation and indexing. |
+| 11 | **Object and reference validity** — CWE-704 incorrect type conversion, CWE-843 type confusion | Check alignment, active union members, object lifetime, pointer provenance, and which types may access an object. |
+| 12 | **Ownership, moves, and borrowing** | Track ownership transfer and mutable access. Check borrowed references, iterators, views, and callback captures when an owner is destroyed or its storage is replaced. |
+| 13 | **Scope exit and cleanup** | Verify destruction and ownership through early returns, exceptions, partial construction, container changes, and Qt parent ownership and deferred destruction. |
+| 14 | **Library, raw-pointer, and FFI contracts** | Check caller and callee obligations for raw pointers, foreign calls, and libraries. Return `UNKNOWN` for unresolved safety obligations. |
+| 15 | **Source-to-IR and whole-program guarantees** | Define the supported C++ and Qt subset. Validate safety-relevant behavior across translation units, calls, and callbacks, and prove the combined IR checks under documented assumptions. |
 
 See the [detailed verification plan](docs/juliet-test-inventory.md#memory-safety-verification-plan)
-for Juliet case counts and benchmark scope.
-
-### Safe Rust–level memory safety goal
-
-The comparison target is memory safety and data-race freedom for a
-documented subset of C++ and Qt. Reaching that goal requires these
-guarantees to hold together across a program.
-
-| Verification area | Required guarantee |
-| --- | --- |
-| Ownership, moves, and borrowing | Track ownership transfers and the validity of borrowed references, iterators, views, and callback captures. Enforce rules for mutable access and invalidate borrows when an owner is destroyed or storage is replaced. |
-| Object and reference validity | Check lifetime, alignment, effective object type, and initialization before access. Model pointer provenance and which allocation or subobject a pointer may refer to. |
-| Scope exit and cleanup | Check destruction and ownership transfer through early returns, exceptions, partial construction, and container changes. Include Qt parent ownership and deferred destruction. |
-| Thread transfer and shared access | Check which objects may move between threads and which may be shared. Model mutexes, atomics, thread lifetimes, and Qt thread affinity after the standard C++ and POSIX baseline. |
-| Libraries, raw pointers, and FFI | Require explicit contracts for operations whose safety relies on caller obligations, including raw-pointer APIs, foreign calls, and unmodeled libraries. Propagate unresolved obligations as `UNKNOWN`. |
-| Source-to-IR and whole-program coverage | Define the supported source subset and validate that lowering preserves the safety-relevant behavior across translation units, calls, and callbacks. Prove the IR checks for that model and document the assumptions behind each result. |
-
-[The Rust Reference on undefined behavior](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) ·
-[The Rustonomicon on thread-safety traits](https://doc.rust-lang.org/nomicon/send-and-sync.html)
+for Juliet case counts and benchmark scope. The
+[Rust Reference](https://doc.rust-lang.org/reference/behavior-considered-undefined.html)
+and [Rustonomicon](https://doc.rust-lang.org/nomicon/send-and-sync.html)
+describe the safety rules used as the comparison target.
 
 ## Documentation
 
