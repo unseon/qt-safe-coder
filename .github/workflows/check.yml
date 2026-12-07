@@ -14,4 +14,12 @@ jobs:
         with:
           build: "true"
       - run: lake env lean Tests.lean
-      - run: bash tests/cpp-verdicts.sh
+      - name: Install Qt development headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qt6-base-dev
+      - name: Check C++ and Qt frontend verdicts
+        run: |
+          export QT_INCLUDE="$(pkg-config --variable=includedir Qt6Core)"
+          test -f "$QT_INCLUDE/QtCore/QObject"
+          bash tests/cpp-verdicts.sh

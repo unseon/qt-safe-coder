@@ -10,6 +10,9 @@ def parseLine (line : String) : Option Instr :=
   match lineWords line with
   | [] => none
   | ["alloc", dst] => some (.alloc dst)
+  | ["child", dst, parent] => some (.child dst parent)
+  | ["set-parent", ptr, parent] => some (.setParent ptr (some parent))
+  | ["detach", ptr] => some (.setParent ptr none)
   | ["alias", dst, src] => some (.alias dst src)
   | ["free", ptr] => some (.free ptr)
   | ["read", ptr] => some (.read ptr)

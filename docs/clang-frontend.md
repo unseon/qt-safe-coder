@@ -22,8 +22,8 @@ converter records the target and argument; Lean consults the supplied lifetime
 summary when it reaches the call.
 
 The prototype supports the AST shapes shown here and a final return. Arrays,
-preprocessor directives other than the leading `#include <memory>` described
-below, and unsupported AST shapes produce a single
+preprocessor directives other than the leading headers described below, and
+unsupported AST shapes produce a single
 `unsupported` instruction with exit code 2, as do Clang syntax errors. The
 converter does not compile or run the C++ program.
 
@@ -79,6 +79,41 @@ operation observes them.
 The proof still applies to the generated lifetime IR. The source-level claim
 also assumes that the frontend recognizes the supported standard library
 operations and preserves their lifetime effects.
+
+## QObject parenting
+
+With Clang and Qt 6 development headers installed, the frontend accepts a
+single leading `#include <QObject>` followed by a straight-line `int main()`.
+It models the public Qt API's lifetime effects.
+
+| Supported source operation | Lifetime IR |
+| --- | --- |
+| `new QObject()` or `new QObject(nullptr)` in a local pointer declaration | `alloc` |
+| `new QObject(parent)` in a local pointer declaration | `child` |
+| Initializing one local QObject pointer from another | `alias` |
+| `object->setParent(parent)` | `set-parent` |
+| `object->setParent(nullptr)` | `detach` |
+| `delete object` | `free` |
+| `object->parent();` with its result discarded | `read` of the receiver |
+
+The translation assumes ordinary single-threaded Qt Core, successful
+allocation, and no reentrant lifetime effects. The prototype uses the
+resolved member calls in Clang's AST and the trusted Qt headers supplied in
+`-QtInclude`. It does not translate the implementation of Qt's child list.
+Other calls such as `deleteLater()`, control flow, and stack-allocated
+QObjects are outside the automatic frontend subset.
+
+```sh
+export QT_INCLUDE="$(pkg-config --variable=includedir Qt6Core)"
+pwsh -NoProfile -File ./Translate-Cpp.ps1 examples/qobject-detach.cpp -QtInclude "$QT_INCLUDE" > translated.ir
+lake exe qt-safe-coder translated.ir
+bash tests/cpp-verdicts.sh
+```
+
+The regression cases verify `PASS` after detaching, `FAIL` after destroying
+the replacement parent, and `UNKNOWN` for deferred deletion. The [separate
+runtime example](../examples/qobject-reparent.cpp) observes the corresponding
+synchronous lifetime events with `QPointer`.
 
 ## One branch, two paths
 

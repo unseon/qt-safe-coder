@@ -2,6 +2,8 @@ namespace QtSafeCoder
 
 inductive Instr where
   | alloc (dst : String)
+  | child (dst parent : String)
+  | setParent (ptr : String) (parent : Option String)
   | alias (dst src : String)
   | free (ptr : String)
   | read (ptr : String)
@@ -14,8 +16,9 @@ structure State where
   env : String → Option Nat
   live : Nat → Bool
   next : Nat
+  ancestors : Nat → List Nat
 
-def initial : State := ⟨fun _ => none, fun _ => false, 0⟩
+def initial : State := ⟨fun _ => none, fun _ => false, 0, fun _ => []⟩
 
 def bind (s : State) (ptr : String) (obj : Nat) : State :=
   { s with env := fun name => if name == ptr then some obj else s.env name }
@@ -26,14 +29,39 @@ def setLive (s : State) (obj : Nat) (value : Bool) : State :=
 def allocate (s : State) (dst : String) : State :=
   { setLive (bind s dst s.next) s.next true with next := s.next + 1 }
 
+def allocateChild (s : State) (dst : String) (parent : Nat) : State :=
+  { allocate s dst with
+    ancestors := fun id => if id == s.next then parent :: s.ancestors parent else s.ancestors id }
+
+def destroy (s : State) (obj : Nat) : State :=
+  { s with live := fun id => s.live id && !(id == obj || (s.ancestors id).contains obj) }
+
+def resolveParentChain (s : State) : Option String → Option (List Nat)
+  | none => some []
+  | some ptr => do
+    let parent ← s.env ptr
+    if s.live parent then some (parent :: s.ancestors parent) else none
+
+def updateParentChain (s : State) (obj : Nat) (chain : List Nat) : State :=
+  { s with ancestors := fun id =>
+      if id == obj then chain
+      else
+        let old := s.ancestors id
+        if old.contains obj then old.takeWhile (· != obj) ++ (obj :: chain) else old }
+
 /-- Operational rules. A dead-object read has a fault transition; unsupported
     instructions, unbound operands and invalid frees have no transition. -/
 inductive Step : State → Instr → Option State → Prop where
   | alloc : Step s (.alloc dst) (some (allocate s dst))
+  | child : s.env parent = some obj → s.live obj = true →
+      Step s (.child dst parent) (some (allocateChild s dst obj))
+  | setParent : s.env ptr = some obj → s.live obj = true →
+      resolveParentChain s parent = some chain → chain.contains obj = false →
+      Step s (.setParent ptr parent) (some (updateParentChain s obj chain))
   | alias : s.env src = some obj →
       Step s (.alias dst src) (some (bind s dst obj))
   | free : s.env ptr = some obj → s.live obj = true →
-      Step s (.free ptr) (some (setLive s obj false))
+      Step s (.free ptr) (some (destroy s obj))
   | read : s.env ptr = some obj → s.live obj = true →
       Step s (.read ptr) (some s)
   | uaf : s.env ptr = some obj → s.live obj = false →
@@ -58,13 +86,23 @@ def Verdict.label : Verdict → String
 
 def checkStep (s : State) : Instr → Except Verdict State
   | .alloc dst => .ok (allocate s dst)
+  | .child dst parent =>
+    match s.env parent with
+    | some obj => if s.live obj then .ok (allocateChild s dst obj) else .error .unknown
+    | none => .error .unknown
+  | .setParent ptr parent =>
+    match s.env ptr, resolveParentChain s parent with
+    | some obj, some chain =>
+      if s.live obj && !chain.contains obj then .ok (updateParentChain s obj chain)
+      else .error .unknown
+    | _, _ => .error .unknown
   | .alias dst src =>
     match s.env src with
     | some obj => .ok (bind s dst obj)
     | none => .error .unknown
   | .free ptr =>
     match s.env ptr with
-    | some obj => if s.live obj then .ok (setLive s obj false) else .error .unknown
+    | some obj => if s.live obj then .ok (destroy s obj) else .error .unknown
     | none => .error .unknown
   | .read ptr =>
     match s.env ptr with
@@ -96,6 +134,20 @@ theorem checkFrom_rejects_uaf (fault : ReachesUAF s program) :
   | later step _ ih =>
     cases step with
     | alloc => exact ih
+    | child bound live =>
+      unfold checkFrom checkStep
+      dsimp only
+      rw [bound]
+      dsimp only
+      rw [live]
+      exact ih
+    | setParent bound live resolved acyclic =>
+      unfold checkFrom checkStep
+      dsimp only
+      rw [bound, resolved]
+      dsimp only
+      rw [live, acyclic]
+      exact ih
     | alias bound =>
       unfold checkFrom checkStep
       dsimp only
@@ -160,12 +212,12 @@ def checkEffectStep (summaries : CallSummaries) (s : State) :
   | .base instr => checkStep s instr
   | .mayFree ptr =>
     match s.env ptr with
-    | some obj => .ok (setLive s obj false)
+    | some obj => .ok (destroy s obj)
     | none => .error .unknown
   | .call callee ptr =>
     match summaries.lookup callee, s.env ptr with
     | some .preservesLiveness, some _ => .ok s
-    | some .mayFree, some obj => .ok (setLive s obj false)
+    | some .mayFree, some obj => .ok (destroy s obj)
     | _, _ => .error .unknown
 
 def checkEffectsFrom (summaries : CallSummaries) (s : State) : List EffectInstr → Verdict

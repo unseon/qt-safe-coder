@@ -1,0 +1,6 @@
+alloc parent
+child child parent
+child grandchild child
+alias borrowed grandchild
+free parent
+read borrowed

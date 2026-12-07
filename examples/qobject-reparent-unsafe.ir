@@ -1,0 +1,10 @@
+alloc old
+alloc replacement
+child child old
+child leaf child
+alias borrowed leaf
+set-parent child replacement
+free old
+read borrowed
+free replacement
+read borrowed

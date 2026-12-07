@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)] [string] $Path,
     [string] $Clang = 'clang',
-    [switch] $Effects
+    [switch] $Effects,
+    [string] $QtInclude
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,6 +44,87 @@ function Get-FreePointer($Node, $Pointers) {
     if ($Node.kind -ceq 'CXXDeleteExpr' -and !$Node.isArray -and $Node.inner.Count -eq 1) {
         Get-LocalName $Node.inner[0] $Pointers
     }
+}
+
+function Test-NullPointer($Node) {
+    $Node.kind -ceq 'ImplicitCastExpr' -and $Node.castKind -ceq 'NullToPointer' -and
+        [bool](Get-ChildNode $Node 'CXXNullPtrLiteralExpr')
+}
+
+function Convert-QtMain($Main, [string] $Source, [int] $HeaderLength) {
+    $begin = $Main.range.begin.offset
+    $end = $Main.range.end
+    if ($Main.kind -cne 'FunctionDecl' -or $Main.name -cne 'main' -or
+        $Main.loc.file -cne '<stdin>' -or $Main.type.qualType -cne 'int ()' -or
+        $null -eq $begin -or $begin -lt $HeaderLength -or $null -eq $end.offset -or
+        $Source.Substring($HeaderLength, $begin - $HeaderLength).Trim() -or
+        $Source.Substring($end.offset + $end.tokLen).Trim()) { Unsupported }
+
+    $body = Get-ChildNode $Main 'CompoundStmt'
+    if (!$body -or $body.inner.Count -eq 0 -or
+        $body.inner[-1].kind -cne 'ReturnStmt') { Unsupported }
+
+    $pointers = @{}
+    $ir = [System.Collections.Generic.List[string]]::new()
+    for ($i = 0; $i -lt $body.inner.Count; $i++) {
+        $statement = $body.inner[$i]
+        if ($statement.kind -ceq 'DeclStmt') {
+            $var = Get-ChildNode $statement 'VarDecl'
+            if ($var.type.qualType -cne 'QObject *' -or $var.storageClass -or $var.tls -or
+                $var.inner.Count -ne 1 -or $var.name -cnotmatch '^[A-Za-z_][A-Za-z_0-9]*$') {
+                Unsupported
+            }
+            $init = $var.inner[0]
+            if ($init.kind -ceq 'CXXNewExpr' -and !$init.isArray -and !$init.isPlacement -and
+                $init.type.qualType -ceq 'QObject *') {
+                $ctor = Get-ChildNode $init 'CXXConstructExpr'
+                if ($ctor.type.qualType -cne 'QObject' -or $ctor.inner.Count -ne 1) { Unsupported }
+                $arg = $ctor.inner[0]
+                if ($arg.kind -ceq 'CXXDefaultArgExpr' -or (Test-NullPointer $arg)) {
+                    $ir.Add("alloc $($var.name)")
+                } else {
+                    $parent = Get-LocalName $arg $pointers
+                    if (!$parent) { Unsupported }
+                    $ir.Add("child $($var.name) $parent")
+                }
+            } else {
+                $alias = Get-LocalName $init $pointers
+                if (!$alias) { Unsupported }
+                $ir.Add("alias $($var.name) $alias")
+            }
+            $pointers[$var.id] = $var.name
+        } elseif ($statement.kind -ceq 'CXXDeleteExpr') {
+            $ptr = Get-FreePointer $statement $pointers
+            if (!$ptr) { Unsupported }
+            $ir.Add("free $ptr")
+        } elseif ($statement.kind -ceq 'CXXMemberCallExpr') {
+            $member = $statement.inner[0]
+            if ($member.kind -cne 'MemberExpr' -or !$member.isArrow -or
+                !$member.referencedMemberDecl -or $member.inner.Count -ne 1) { Unsupported }
+            $receiver = $member.inner[0]
+            if ($receiver.kind -ceq 'ImplicitCastExpr' -and $receiver.castKind -ceq 'NoOp') {
+                $receiver = Get-ChildNode $receiver 'ImplicitCastExpr'
+            }
+            $ptr = Get-LocalName $receiver $pointers
+            if (!$ptr) { Unsupported }
+            if ($member.name -ceq 'parent' -and $statement.inner.Count -eq 1) {
+                $ir.Add("read $ptr")
+            } elseif ($member.name -ceq 'setParent' -and $statement.inner.Count -eq 2) {
+                $arg = $statement.inner[1]
+                if (Test-NullPointer $arg) {
+                    $ir.Add("detach $ptr")
+                } else {
+                    $parent = Get-LocalName $arg $pointers
+                    if (!$parent) { Unsupported }
+                    $ir.Add("set-parent $ptr $parent")
+                }
+            } else { Unsupported }
+        } elseif ($statement.kind -cne 'ReturnStmt' -or $i -ne $body.inner.Count - 1 -or
+            !(Get-ChildNode $statement 'IntegerLiteral')) {
+            Unsupported
+        }
+    }
+    $ir
 }
 
 function Test-ArgumentCountGuard($Node, $ArgCount) {
@@ -112,13 +194,34 @@ function Expand-Block($Block) {
 }
 
 $source = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path).Path)
-# Allow one leading standard header for the unique_ptr subset.
+# Allow one leading header for the selected subset.
 $memoryHeader = '\A[ \t]*#[ \t]*include[ \t]+<memory>[ \t]*\r?\n'
+$qtHeader = '\A[ \t]*#[ \t]*include[ \t]+<QObject>[ \t]*\r?\n'
 $hasMemory = $source -cmatch $memoryHeader
-if (($hasMemory -and $Effects) -or
-    ($source -creplace $memoryHeader, '') -cmatch '[^\x09\x0a\x0d\x20-\x7e]|[#\\]|%:|\?\?') { Unsupported }
+$hasQt = $source -cmatch $qtHeader
+$headerPattern = if ($hasQt) { $qtHeader } else { $memoryHeader }
+if ((($hasMemory -or $hasQt) -and $Effects) -or
+    ($source -creplace $headerPattern, '') -cmatch '[^\x09\x0a\x0d\x20-\x7e]|[#\\]|%:|\?\?') {
+    Unsupported
+}
 
 $compiler = (Get-Command $Clang -CommandType Application -TotalCount 1).Source
+if ($hasQt) {
+    if (!$QtInclude) { Unsupported }
+    $headerLength = [regex]::Match($source, $qtHeader).Length
+    $compilerArgs = @(
+        '--driver-mode=g++', '-std=c++17', '-I', $QtInclude, '-I', (Join-Path $QtInclude 'QtCore'),
+        '-fsyntax-only', '-Xclang', '-ast-dump=json', '-Xclang', '-ast-dump-filter=main', '-x', 'c++', '-'
+    )
+    $json = $source | & $compiler @compilerArgs
+    if ($LASTEXITCODE -ne 0 -or !$json) { Unsupported }
+    # The filtered dump emits one unindented JSON object per matching declaration.
+    # Only accept a primary-source main spanning the input after the include.
+    $declarations = ($json -join [char]10) -csplit '(?m)(?=^\{)'
+    $main = $declarations[-1] | ConvertFrom-Json
+    Convert-QtMain $main $source $headerLength
+    return
+}
 $json = $source | & $compiler --driver-mode=g++ -std=c++17 -fsyntax-only -Xclang -ast-dump=json -x c++ -
 if ($LASTEXITCODE -ne 0) { Unsupported }
 $ast = ($json -join "`n") | ConvertFrom-Json

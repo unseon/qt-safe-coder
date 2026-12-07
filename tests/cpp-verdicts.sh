@@ -7,9 +7,10 @@ trap 'rm -rf -- "$scratch"' EXIT
 
 check_verdict() {
     local example=$1 expected_translation=$2 expected_verdict=$3 expected_exit=$4
+    shift 4
     local ir="$scratch/$example.ir" translation_exit=0 verdict_exit=0 verdict
 
-    pwsh -NoProfile -File ./Translate-Cpp.ps1 "examples/$example.cpp" > "$ir" ||
+    pwsh -NoProfile -File ./Translate-Cpp.ps1 "examples/$example.cpp" "$@" > "$ir" ||
         translation_exit=$?
     if [[ $translation_exit != "$expected_translation" ]]; then
         printf '%s.cpp: translator exited %s, expected %s\n' \
@@ -40,3 +41,9 @@ check_verdict unique-ptr-unsafe 0 FAIL 1
 check_verdict unique-ptr-custom-deleter 2 UNKNOWN 2
 check_verdict unique-ptr-scope-safe 0 PASS 0
 check_verdict unique-ptr-scope-unsafe 0 FAIL 1
+
+if [[ -n ${QT_INCLUDE:-} ]]; then
+    check_verdict qobject-detach 0 PASS 0 -QtInclude "$QT_INCLUDE"
+    check_verdict qobject-reparent-unsafe 0 FAIL 1 -QtInclude "$QT_INCLUDE"
+    check_verdict qobject-deferred 2 UNKNOWN 2 -QtInclude "$QT_INCLUDE"
+fi

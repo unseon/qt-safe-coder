@@ -10,15 +10,19 @@ and checker share only the IR, state, and primitive updates.
 | IR instruction | Operational meaning |
 | --- | --- |
 | `alloc p` | Create a fresh live object and bind `p` to it. |
+| `child c p` | Create a fresh live child of the live object bound to `p` and bind `c` to it. |
+| `set-parent c p` | Move a live object and its descendants under another live object, if the move preserves a tree. |
+| `detach c` | Remove a live object from its parent while preserving its descendants. |
 | `alias q p` | Copy the object identity bound to `p` into `q`, even if the object is dead. |
-| `free p` | Mark the live object bound to `p` dead. All aliases retain their bindings. |
+| `free p` | Mark the live object bound to `p` and all its descendants dead. All aliases retain their bindings. |
 | `read p` | Take a normal step for a live object and a UAF fault step for a dead object. |
 
 Execution starts with no bindings and no live objects. Allocation always
 succeeds and assigns a new identity, including when the destination is
 rebound. Reads model a liveness observation without values. Each instruction
-executes once, in order. Unsupported instructions, unbound operands, and
-frees of dead objects have no operational transition.
+executes once, in order. Unsupported instructions, unbound operands, frees
+of dead objects, child creation under a dead parent, and invalid parent
+changes have no operational transition.
 
 The CLI accepts one instruction per line with space or tab separators.
 Blank lines are ignored. Unrecognized lines or wrong operand counts become
@@ -138,6 +142,47 @@ bash tests/cpp-verdicts.sh
 The tests compare generated IR with reference fixtures and check verdicts and
 exit codes for both the raw pointer and [unique pointer](clang-frontend.md#borrowing-from-stdunique_ptrint)
 cases. Clang only parses the inputs. The unsafe fixtures are never executed.
+
+## QObject parent ownership
+
+The IR models ownership trees on one thread. A child acquires its initial
+parent at construction, and ownership follows object identity even if a
+pointer variable is rebound. The `set-parent` and `detach` instructions model
+successful calls to `QObject::setParent(p)` and `QObject::setParent(nullptr)`.
+They update the parent chain for the entire subtree and preserve the
+identity and liveness of every object. Attempts to form a cycle or use dead
+objects for parenting yield `UNKNOWN`.
+
+A `free` models completed synchronous destruction. A subsequent read
+through an alias to a destroyed descendant is a UAF. Access during
+destruction, callbacks during parenting, cross-thread parenting, signals,
+and deferred deletion are outside this model.
+
+The [Qt runtime example](../examples/qobject-parent.cpp) uses `QPointer` to
+observe descendant liveness on either side of parent destruction. The two
+IR fixtures represent a raw borrow under the same ownership tree. Only the
+IR attempts the read after destruction. The guarded runtime example is
+paired manually with those fixtures.
+
+From the repository root, with Qt 6 development headers installed:
+
+```sh
+c++ -std=c++17 examples/qobject-parent.cpp $(pkg-config --cflags --libs Qt6Core) -o /tmp/qt-parent-demo
+/tmp/qt-parent-demo
+lake exe qt-safe-coder examples/qobject-parent-safe.ir
+lake exe qt-safe-coder examples/qobject-parent-unsafe.ir
+```
+
+The [reparenting runtime example](../examples/qobject-reparent.cpp)
+observes both a child and its descendant through guarded pointers. The
+[detach IR](../examples/qobject-detach.ir) passes after the old parent is
+destroyed. The [reparenting IR](../examples/qobject-reparent-unsafe.ir) passes its
+first read after old-parent destruction and fails its second read after
+new-parent destruction. These IRs describe the Qt API's lifetime effects
+directly.
+
+The [Clang frontend guide](clang-frontend.md#qobject-parenting) shows how to
+generate the detach and reparent IR from restricted Qt C++ source.
 
 ## Vision
 Combine AI-assisted development with mathematically grounded safety checks, while preserving the existing C++ compiler, SDK, and application runtime.

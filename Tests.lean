@@ -25,7 +25,43 @@ example : check [.read "unbound"] = .unknown := rfl
 example : check [.alloc "p", .free "p", .free "p"] = .unknown := rfl
 example : check [.unsupported, .alloc "p", .free "p", .read "p"] = .unknown := rfl
 
+example : check [.alloc "parent", .child "child" "parent", .alias "borrow" "child",
+    .read "borrow", .free "parent"] = .pass := rfl
+
+example : check [.alloc "parent", .child "child" "parent", .child "leaf" "child",
+    .alias "borrow" "leaf", .free "parent", .read "borrow"] = .fail := rfl
+
+example : check [.alloc "parent", .child "left" "parent", .child "right" "parent",
+    .free "left", .read "parent", .read "right", .free "parent"] = .pass := rfl
+
+example : check [.alloc "parent", .free "parent", .child "child" "parent"] = .unknown := rfl
+
+example : check [.alloc "parent", .child "child" "parent", .alias "borrow" "child",
+    .alloc "parent", .free "parent", .read "borrow"] = .pass := rfl
+
 #print axioms QtSafeCoder.check_sound
+
+def detachableTree : Program :=
+  [.alloc "old", .alloc "new", .child "child" "old", .child "leaf" "child",
+    .alias "borrow" "leaf"]
+
+example : check (detachableTree ++ [.setParent "child" none, .free "old",
+    .read "borrow", .free "child"]) = .pass := rfl
+
+example : check (detachableTree ++ [.setParent "child" (some "new"), .free "old",
+    .read "borrow"]) = .pass := rfl
+
+example : check (detachableTree ++ [.setParent "child" (some "new"), .free "old",
+    .read "borrow", .free "new", .read "borrow"]) = .fail := rfl
+
+example : check (detachableTree ++ [.setParent "child" (some "leaf")]) = .unknown := rfl
+
+example : check (detachableTree ++ [.setParent "child" (some "child")]) = .unknown := rfl
+
+example : check (detachableTree ++ [.free "new", .setParent "child" (some "new")]) =
+    .unknown := rfl
+
+example : check (detachableTree ++ [.free "old", .setParent "child" none]) = .unknown := rfl
 
 def noFree : Program := [.alloc "p", .alias "q" "p", .read "q"]
 

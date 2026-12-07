@@ -1,0 +1,8 @@
+alloc old
+child child old
+child leaf child
+alias borrowed leaf
+detach child
+free old
+read borrowed
+free child
