@@ -70,16 +70,36 @@ for the public dataset, file-level diagnostics, and reproduction commands.
 | 5 | CWE-590 Free of memory not on the heap | Planned. Track whether a pointer refers to heap, stack, or static storage. |
 | 6 | CWE-476 Null pointer dereference | Planned. Carry null-check results along each path. |
 
-The next verification areas cover three additional classes of errors.
+### Additional CWE targets
 
 | Area | CWE targets | Verification work |
 | --- | --- | --- |
 | Bounds | CWE-125 out-of-bounds read and CWE-787 out-of-bounds write | Track allocation size, pointer offset, and access width. Start with Juliet CWE-126, CWE-127, and CWE-124, then cover stack and heap buffer overflows (CWE-121 and CWE-122). |
 | Initialization | CWE-457 uninitialized variable and CWE-908 uninitialized resource | Track whether each read is preceded by initialization on every reachable path. Start with CWE-457. |
+| Allocation size arithmetic | CWE-190 integer overflow, CWE-131 incorrect buffer size, and CWE-680 integer overflow to buffer overflow | Check size calculations, narrowing conversions, and overflow before allocation and indexing. |
+| Type confusion | CWE-704 incorrect type conversion and CWE-843 access through an incompatible type | Check casts, alignment, active union members, and the types that may legally access an object. |
 | Data races | CWE-362 race condition and CWE-820 missing synchronization | Model shared-memory reads and writes and the ordering provided by mutexes and thread joins. Start with standard C++ and POSIX threads. |
 
 See the [detailed verification plan](docs/juliet-test-inventory.md#memory-safety-verification-plan)
 for Juliet case counts and benchmark scope.
+
+### Safe Rust–level memory safety goal
+
+The comparison target is memory safety and data-race freedom for a
+documented subset of C++ and Qt. Reaching that goal requires these
+guarantees to hold together across a program.
+
+| Verification area | Required guarantee |
+| --- | --- |
+| Ownership, moves, and borrowing | Track ownership transfers and the validity of borrowed references, iterators, views, and callback captures. Enforce rules for mutable access and invalidate borrows when an owner is destroyed or storage is replaced. |
+| Object and reference validity | Check lifetime, alignment, effective object type, and initialization before access. Model pointer provenance and which allocation or subobject a pointer may refer to. |
+| Scope exit and cleanup | Check destruction and ownership transfer through early returns, exceptions, partial construction, and container changes. Include Qt parent ownership and deferred destruction. |
+| Thread transfer and shared access | Check which objects may move between threads and which may be shared. Model mutexes, atomics, thread lifetimes, and Qt thread affinity after the standard C++ and POSIX baseline. |
+| Libraries, raw pointers, and FFI | Require explicit contracts for operations whose safety relies on caller obligations, including raw-pointer APIs, foreign calls, and unmodeled libraries. Propagate unresolved obligations as `UNKNOWN`. |
+| Source-to-IR and whole-program coverage | Define the supported source subset and validate that lowering preserves the safety-relevant behavior across translation units, calls, and callbacks. Prove the IR checks for that model and document the assumptions behind each result. |
+
+[The Rust Reference on undefined behavior](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) ·
+[The Rustonomicon on thread-safety traits](https://doc.rust-lang.org/nomicon/send-and-sync.html)
 
 ## Documentation
 
