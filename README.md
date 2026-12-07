@@ -64,23 +64,27 @@ for the public dataset, file-level diagnostics, and reproduction commands.
 The goal is memory safety and data-race freedom comparable to safe Rust
 for a documented subset of C++ and Qt.
 
-| Order | Weakness or verification area | Status or verification work |
-| ---: | --- | --- |
-| 1 | CWE-416 Use-after-free | Benchmarked. All 459 Juliet case pairs matched their expected verdicts. |
-| 2 | [CWE-415 Double free](docs/juliet-double-free.md) | Benchmarked. Detected 928 of 962 bad entries (96.5%). The other 34 were inconclusive. |
-| 3 | CWE-762 Mismatched allocation and deallocation | In progress. A local smoke test matched all 3 sampled Juliet pairs. The full 3,564-case sweep is pending. |
-| 4 | CWE-761 Free of a pointer outside the start of a buffer | Planned. Track the pointer's offset from the allocation base. |
-| 5 | CWE-590 Free of memory not on the heap | Planned. Track whether a pointer refers to heap, stack, or static storage. |
-| 6 | CWE-476 Null pointer dereference | Planned. Carry null-check results along each path. |
-| 7 | **Array bounds** — CWE-125 out-of-bounds read, CWE-787 out-of-bounds write | Check that the full byte range of every access stays within the allocation. Start with Juliet CWE-126 (buffer over-read), CWE-127 (buffer under-read), and CWE-124 (buffer underwrite), then cover CWE-121 and CWE-122 (stack and heap buffer overflows). |
-| 8 | **Initialization** — CWE-457 use of an uninitialized variable, CWE-908 use of an uninitialized resource | Verify that the necessary initialization precedes each read on every reachable path. Start with CWE-457. |
-| 9 | **Data races** — CWE-362 race condition, CWE-820 missing synchronization | Check that conflicting accesses to the same memory by different threads are ordered by synchronization when at least one is a write and at least one is non-atomic. Start with standard C++ and POSIX mutexes and thread joins, then cover atomics, thread transfer, and Qt thread affinity. |
-| 10 | **Allocation size arithmetic** — CWE-190 integer overflow, CWE-131 incorrect buffer size, CWE-680 integer overflow to buffer overflow | Check size calculations, narrowing conversions, and overflow before allocation and indexing. |
-| 11 | **Object and reference validity** — CWE-704 incorrect type conversion, CWE-843 type confusion | Check alignment, active union members, object lifetime, pointer provenance, and which types may access an object. |
-| 12 | **Ownership, moves, and borrowing** | Track ownership transfer and mutable access. Check borrowed references, iterators, views, and callback captures when an owner is destroyed or its storage is replaced. |
-| 13 | **Scope exit and cleanup** | Verify destruction and ownership through early returns, exceptions, partial construction, container changes, and Qt parent ownership and deferred destruction. |
-| 14 | **Library, raw-pointer, and FFI contracts** | Check caller and callee obligations for raw pointers, foreign calls, and libraries. Return `UNKNOWN` for unresolved safety obligations. |
-| 15 | **Source-to-IR and whole-program guarantees** | Define the supported C++ and Qt subset. Validate safety-relevant behavior across translation units, calls, and callbacks, and prove the combined IR checks under documented assumptions. |
+| Order | Verification area | Related CWE | Status or verification work |
+| ---: | --- | --- | --- |
+| 1 | Use-after-free | [CWE-416](https://cwe.mitre.org/data/definitions/416.html) | Benchmarked. All 459 Juliet case pairs matched their expected verdicts. |
+| 2 | [Double free](docs/juliet-double-free.md) | [CWE-415](https://cwe.mitre.org/data/definitions/415.html) | Benchmarked. Detected 928 of 962 bad entries (96.5%). The other 34 were inconclusive. |
+| 3 | Mismatched allocation and deallocation | [CWE-762](https://cwe.mitre.org/data/definitions/762.html) | In progress. A local smoke test matched all 3 sampled Juliet pairs. The full 3,564-case sweep is pending. |
+| 4 | Free of an interior pointer | [CWE-761](https://cwe.mitre.org/data/definitions/761.html) | Planned. Track the pointer's offset from the allocation base. |
+| 5 | Free of non-heap memory | [CWE-590](https://cwe.mitre.org/data/definitions/590.html) | Planned. Track whether a pointer refers to heap, stack, or static storage. |
+| 6 | Null pointer dereference | [CWE-476](https://cwe.mitre.org/data/definitions/476.html) | Planned. Carry null-check results along each path. |
+| 7 | Array bounds | [CWE-125](https://cwe.mitre.org/data/definitions/125.html), [CWE-787](https://cwe.mitre.org/data/definitions/787.html), [CWE-126](https://cwe.mitre.org/data/definitions/126.html), [CWE-127](https://cwe.mitre.org/data/definitions/127.html), [CWE-124](https://cwe.mitre.org/data/definitions/124.html), [CWE-121](https://cwe.mitre.org/data/definitions/121.html), [CWE-122](https://cwe.mitre.org/data/definitions/122.html) | Check that the full byte range of every access stays within the allocation. Start with Juliet CWE-126 (buffer over-read), CWE-127 (buffer under-read), and CWE-124 (buffer underwrite), then cover CWE-121 and CWE-122 (stack and heap buffer overflows). |
+| 8 | Initialization | [CWE-457](https://cwe.mitre.org/data/definitions/457.html), [CWE-908](https://cwe.mitre.org/data/definitions/908.html) | Verify that the necessary initialization precedes each read on every reachable path. Start with CWE-457. |
+| 9 | Data races | [CWE-362](https://cwe.mitre.org/data/definitions/362.html), [CWE-820](https://cwe.mitre.org/data/definitions/820.html) | Check that conflicting accesses to the same memory by different threads are ordered by synchronization when at least one is a write and at least one is non-atomic. Start with standard C++ and POSIX mutexes and thread joins, then cover atomics, thread transfer, and Qt thread affinity. |
+| 10 | Allocation size arithmetic | [CWE-190](https://cwe.mitre.org/data/definitions/190.html), [CWE-131](https://cwe.mitre.org/data/definitions/131.html), [CWE-680](https://cwe.mitre.org/data/definitions/680.html) | Check size calculations, narrowing conversions, and overflow before allocation and indexing. |
+| 11 | Object and reference validity | [CWE-704](https://cwe.mitre.org/data/definitions/704.html), [CWE-843](https://cwe.mitre.org/data/definitions/843.html) | Check alignment, active union members, object lifetime, pointer provenance, and which types may access an object. |
+| 12 | Ownership, moves, and borrowing | [CWE-416](https://cwe.mitre.org/data/definitions/416.html), [CWE-825](https://cwe.mitre.org/data/definitions/825.html), [CWE-672](https://cwe.mitre.org/data/definitions/672.html) | Track ownership transfer and mutable access. Check borrowed references, iterators, views, and callback captures when an owner is destroyed or its storage is replaced. |
+| 13 | Scope exit and cleanup | [CWE-401](https://cwe.mitre.org/data/definitions/401.html), [CWE-772](https://cwe.mitre.org/data/definitions/772.html), [CWE-415](https://cwe.mitre.org/data/definitions/415.html) | Verify destruction and ownership through early returns, exceptions, partial construction, container changes, and Qt parent ownership and deferred destruction. |
+| 14 | Library, raw-pointer, and FFI contracts | [CWE-628](https://cwe.mitre.org/data/definitions/628.html), [CWE-843](https://cwe.mitre.org/data/definitions/843.html), [CWE-131](https://cwe.mitre.org/data/definitions/131.html) | Check caller and callee obligations for raw pointers, foreign calls, and libraries. Return `UNKNOWN` for unresolved safety obligations. |
+| 15 | Source-to-IR and whole-program guarantees | N/A | Define the supported C++ and Qt subset. Validate safety-relevant behavior across translation units, calls, and callbacks, and prove the combined IR checks under documented assumptions. |
+
+CWE links identify representative failure modes for each area. An area can
+span several CWEs, and a CWE can appear in more than one area. The final
+row validates the analysis itself.
 
 See the [detailed verification plan](docs/juliet-test-inventory.md#memory-safety-verification-plan)
 for Juliet case counts and benchmark scope. The
