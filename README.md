@@ -59,12 +59,33 @@ functions. Clang uses its default checkers without cross-translation-unit
 analysis. See the [benchmark report](docs/juliet-uaf.md)
 for the public dataset, file-level diagnostics, and reproduction commands.
 
+## CWE verification roadmap
+
+| Order | Weakness | Status or next verification work |
+| ---: | --- | --- |
+| 1 | CWE-416 Use-after-free | Benchmarked. All 459 Juliet case pairs matched their expected verdicts. |
+| 2 | [CWE-415 Double free](docs/juliet-double-free.md) | Benchmarked. Detected 928 of 962 bad entries (96.5%). The other 34 were inconclusive. |
+| 3 | CWE-762 Mismatched allocation and deallocation | In progress. A local smoke test matched all 3 sampled Juliet pairs. The full 3,564-case sweep is pending. |
+| 4 | CWE-761 Free of a pointer outside the start of a buffer | Planned. Track the pointer's offset from the allocation base. |
+| 5 | CWE-590 Free of memory not on the heap | Planned. Track whether a pointer refers to heap, stack, or static storage. |
+| 6 | CWE-476 Null pointer dereference | Planned. Carry null-check results along each path. |
+
+The next verification areas cover three additional classes of errors.
+
+| Area | CWE targets | Verification work |
+| --- | --- | --- |
+| Bounds | CWE-125 out-of-bounds read and CWE-787 out-of-bounds write | Track allocation size, pointer offset, and access width. Start with Juliet CWE-126, CWE-127, and CWE-124, then cover stack and heap buffer overflows (CWE-121 and CWE-122). |
+| Initialization | CWE-457 uninitialized variable and CWE-908 uninitialized resource | Track whether each read is preceded by initialization on every reachable path. Start with CWE-457. |
+| Data races | CWE-362 race condition and CWE-820 missing synchronization | Model shared-memory reads and writes and the ordering provided by mutexes and thread joins. Start with standard C++ and POSIX threads. |
+
+See the [detailed verification plan](docs/juliet-test-inventory.md#memory-safety-verification-plan)
+for Juliet case counts and benchmark scope.
+
 ## Documentation
 
 - [Phase 0](docs/phase-0.md) covers the IR, soundness proof, C++ translation assumptions, and research roadmap.
 - [UAF comparison](docs/uaf-comparison.md) records the Clang Static Analyzer baseline and how to reproduce it.
 - [Juliet test case inventory](docs/juliet-test-inventory.md) lists all 118 CWE categories and counts for the 64,123 C/C++ cases in Juliet 1.3.
-- [Memory safety verification plan](docs/juliet-test-inventory.md#memory-safety-verification-plan) prioritizes the next Juliet benchmarks, starting with double free.
 - [Clang frontend](docs/clang-frontend.md) covers supported C++ constructs, explicit paths, and function summaries.
 - The GitHub Wiki contains the Rust and MISRA C++ safety coverage comparison in [English](https://github.com/unseon/qt-safe-coder/wiki/Safety-Coverage-%E2%80%94-Comparison-with-Rust-and-MISRA-C%2B%2B) and [Korean](https://github.com/unseon/qt-safe-coder/wiki/Safety-Coverage-%E2%80%94-Rust-%EB%B0%8F-MISRA-C%2B%2B-%EB%B9%84%EA%B5%90).
 
