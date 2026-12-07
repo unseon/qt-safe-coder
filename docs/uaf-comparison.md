@@ -130,3 +130,69 @@ Clang reports UAF in the diagnostic text as
 code was 0 on the inputs that emitted warnings as well. Compare the text of
 the diagnostics with the table. Qt Safe Coder's verdict and exit code refer
 to the translated IR under the [Phase 0 assumptions](phase-0.md).
+
+## Extended comparison with GCC
+
+The follow-up uses six additional fixtures at
+[`2b6e008`](https://github.com/unseon/qt-safe-coder/commit/2b6e0087cc2510932206485baf16cd0531a59f32).
+It adds move construction, a bounded allocation loop, and a runtime choice of
+Qt parent. The run used Debian 13 on x86-64, Clang Static Analyzer 19.1.7 with
+its default checkers, GCC 14.2.0 with `-O0 -fanalyzer`, and Qt 6.8.2 headers.
+
+| Input | Expected UAF | Clang Static Analyzer | GCC `-fanalyzer` | Qt Safe Coder |
+| --- | --- | --- | --- | --- |
+| `unique-ptr-move-safe.cpp` | No | 🟢 No warning | 🟢 No warning | 🟢 `PASS (0)` |
+| `unique-ptr-move-unsafe.cpp` | Yes | 🟢 UAF | 🔴 UAF missed (no warning) | 🟢 `FAIL (1)` |
+| `unique-ptr-loop-safe.cpp` | No | 🟢 Dead store | 🟢 Uninitialized-value warning | 🟢 `PASS (0)` |
+| `unique-ptr-loop-unsafe.cpp` | Yes | 🟢 UAF and dead store | 🔴 UAF missed (uninitialized-value warning) | 🟢 `FAIL (1)` |
+| `qobject-choice-safe.cpp` | No | 🟢 Potential leak | 🟢 No warning | 🟢 `PASS (0)` |
+| `qobject-choice-unsafe.cpp` | Yes | 🔴 UAF missed (potential leak warning) | 🔴 UAF missed (no warning) | 🟢 `FAIL (1)` |
+
+On these fixtures, Qt Safe Coder detected **3/3** labeled UAFs, Clang detected
+**2/3**, and GCC detected **0/3**. All three tools issued no UAF diagnostic on
+the three safe controls. GCC emitted
+`-Wanalyzer-use-of-uninitialized-value` at the read inside both loop fixtures,
+including the safe one. The indicators score UAF only, so an unrelated
+warning on a safe control still counts as a match.
+
+In the unsafe Qt example, the child can belong to either of two parents.
+Destroying the first parent before accessing the child produces a failing
+path if it owns the child and a passing path otherwise. Qt Safe Coder
+reported `FAIL (1)` for the combined check. The safe control accesses the
+child before either parent is destroyed, so both paths pass.
+
+### Reproduce the extended comparison
+
+Use the same prerequisites as above and add GCC 14.2.0 (`g++`). Run from
+the repository root at `2b6e008`. The C++ regression suite regenerates the
+IR and checks the individual and combined Qt path verdicts. GCC uses a
+compile-only invocation to run its analyzer. The fixture programs are never executed.
+
+```bash
+set -euo pipefail
+
+git rev-parse --short HEAD
+clang --version
+g++ --version
+pkg-config --modversion Qt6Core
+
+export QT_INCLUDE=${QT_INCLUDE:-$(pkg-config --variable=includedir Qt6Core)}
+test -f "$QT_INCLUDE/QtCore/QObject"
+lake build
+bash tests/cpp-verdicts.sh
+
+scratch=$(mktemp -d)
+printf 'Analyzer logs: %s\n' "$scratch"
+for source in examples/{unique-ptr-move,unique-ptr-loop,qobject-choice}-{safe,unsafe}.cpp; do
+    name=${source##*/}
+    name=${name%.cpp}
+    printf '\n=== %s ===\n' "$name"
+    clang --driver-mode=g++ --analyze -std=c++17 \
+        -I "$QT_INCLUDE" -I "$QT_INCLUDE/QtCore" \
+        -Xanalyzer -analyzer-output=text -o /dev/null "$source" \
+        > "$scratch/$name.clang.log" 2>&1
+    g++ -std=c++17 -O0 -fanalyzer -I "$QT_INCLUDE" -I "$QT_INCLUDE/QtCore" \
+        -c "$source" -o "$scratch/$name.o" > "$scratch/$name.gcc.log" 2>&1
+    cat "$scratch/$name.clang.log" "$scratch/$name.gcc.log"
+done
+```
