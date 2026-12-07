@@ -73,3 +73,17 @@ Direct execution of the binary returned the following results.
 
 The Lean tests also construct a semantic UAF trace for the dangling-alias
 example and cover rebinding, freeing through an alias, and invalid operands.
+
+## Paired C++ examples
+
+[`safe.cpp`](examples/safe.cpp) and [`unsafe.cpp`](examples/unsafe.cpp) are
+paired with the corresponding hand-written IR fixtures in the same directory.
+Both bind `q` to the object allocated through `p`. In the safe example the
+read through `q` precedes deletion through `p`. In the unsafe example it
+follows deletion. The IR records those lifetime operations and omits C++ values
+and return behavior.
+
+Both C++ sources passed a Clang C++17 syntax-only check on Windows. The native
+Lean checker reported PASS (0) for `safe.ir` and FAIL (1) for `unsafe.ir`.
+The unsafe C++ source is a static-analysis fixture. Safe C++ checker verdicts
+for these sources are pending a runnable Windows package.
