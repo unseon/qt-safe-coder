@@ -63,6 +63,7 @@ for the public dataset, file-level diagnostics, and reproduction commands.
 - [Phase 0](docs/phase-0.md) covers the IR, soundness proof, C++ translation assumptions, and research roadmap.
 - [UAF comparison](docs/uaf-comparison.md) records the Clang Static Analyzer baseline and how to reproduce it.
 - [Juliet test case inventory](docs/juliet-test-inventory.md) lists all 118 CWE categories and counts for the 64,123 C/C++ cases in Juliet 1.3.
+- [Memory safety verification plan](docs/juliet-test-inventory.md#memory-safety-verification-plan) prioritizes the next Juliet benchmarks, starting with double free.
 - [Clang frontend](docs/clang-frontend.md) covers supported C++ constructs, explicit paths, and function summaries.
 - The GitHub Wiki contains the Rust and MISRA C++ safety coverage comparison in [English](https://github.com/unseon/qt-safe-coder/wiki/Safety-Coverage-%E2%80%94-Comparison-with-Rust-and-MISRA-C%2B%2B) and [Korean](https://github.com/unseon/qt-safe-coder/wiki/Safety-Coverage-%E2%80%94-Rust-%EB%B0%8F-MISRA-C%2B%2B-%EB%B9%84%EA%B5%90).
 
