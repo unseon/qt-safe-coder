@@ -35,3 +35,8 @@ check_verdict() {
 check_verdict safe 0 PASS 0
 check_verdict unsafe 0 FAIL 1
 check_verdict unknown 2 UNKNOWN 2
+check_verdict unique-ptr-safe 0 PASS 0
+check_verdict unique-ptr-unsafe 0 FAIL 1
+check_verdict unique-ptr-custom-deleter 2 UNKNOWN 2
+check_verdict unique-ptr-scope-safe 0 PASS 0
+check_verdict unique-ptr-scope-unsafe 0 FAIL 1

@@ -22,7 +22,8 @@ converter records the target and argument; Lean consults the supplied lifetime
 summary when it reaches the call.
 
 The prototype supports the AST shapes shown here and a final return. Arrays,
-preprocessor directives, and unsupported AST shapes produce a single
+preprocessor directives other than the leading `#include <memory>` described
+below, and unsupported AST shapes produce a single
 `unsupported` instruction with exit code 2, as do Clang syntax errors. The
 converter does not compile or run the C++ program.
 
@@ -35,6 +36,49 @@ lake exe qt-safe-coder translated.ir
 ```
 
 On Windows x64 with Clang 15.0.1, the frontend emitted the existing fixture IR for both C++ examples. The Lean checker returned PASS (0) for the safe one and FAIL (1) for the unsafe one. The frontend is an experimental C++-to-IR translation. The machine-checked theorem covers the resulting typed IR.
+
+## Borrowing from `std::unique_ptr<int>`
+
+This straight-line subset requires a leading `#include <memory>` and Clang
+with C++ standard library headers available. Each owner is a local
+`std::unique_ptr<int>` initialized by `std::make_unique<int>` with an integer
+literal. The initial target has one owner.
+
+| Source operation | Lifetime IR |
+| --- | --- |
+| `auto owner = std::make_unique<int>(42);` | `alloc owner` |
+| `int* borrowed = owner.get();` | `alias borrowed owner` |
+| `owner.reset();` on a nonempty owner | `free owner` |
+| `int value = *borrowed;` | `read borrowed` |
+
+Empty owners stay empty after repeated `reset()`. Raw aliases survive reset and
+still refer to the destroyed object. `get()` on an empty owner yields
+`UNKNOWN` because the IR has no null pointer model.
+
+For an unconditional nested block, the translator emits `free` for each
+nonempty owner at the closing brace, in reverse declaration order. It
+accepts `borrowed = owner.get();` for a previously declared local `int*`,
+including one initialized with `nullptr`. Reading through the pointer before
+it acquires a tracked binding yields `UNKNOWN`. After a block exits, a
+pointer declared outside it retains its alias to the now-destroyed object.
+
+Custom deleters, moves, ownership transfer, branches, early returns, and
+manual deletion in a translation unit with `<memory>` are outside this subset.
+Any remaining owners are destroyed at the end of `main`, after its final
+modeled read. The frontend omits those destructor events because no supported
+operation observes them.
+
+| C++ example | Expected verdict |
+| --- | --- |
+| [Read before reset](../examples/unique-ptr-safe.cpp) | PASS (0) |
+| [Read after reset](../examples/unique-ptr-unsafe.cpp) | FAIL (1) |
+| [Custom deleter](../examples/unique-ptr-custom-deleter.cpp) | UNKNOWN (2) |
+| [Read inside the owner's block](../examples/unique-ptr-scope-safe.cpp) | PASS (0) |
+| [Read after the owner's block exits](../examples/unique-ptr-scope-unsafe.cpp) | FAIL (1) |
+
+The proof still applies to the generated lifetime IR. The source-level claim
+also assumes that the frontend recognizes the supported standard library
+operations and preserves their lifetime effects.
 
 ## One branch, two paths
 

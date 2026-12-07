@@ -135,10 +135,9 @@ lake env lean Tests.lean
 bash tests/cpp-verdicts.sh
 ```
 
-The tests compare generated IR with the reference fixtures for the safe and
-unsafe sources, then check the verdict and exit code for all three sources.
-The unsupported fixture contains a loop, which the frontend rejects. Clang
-only parses the inputs. The unsafe fixture is never executed.
+The tests compare generated IR with reference fixtures and check verdicts and
+exit codes for both the raw pointer and [unique pointer](clang-frontend.md#borrowing-from-stdunique_ptrint)
+cases. Clang only parses the inputs. The unsafe fixtures are never executed.
 
 ## Vision
 Combine AI-assisted development with mathematically grounded safety checks, while preserving the existing C++ compiler, SDK, and application runtime.

@@ -1,0 +1,4 @@
+alloc owner
+alias borrowed owner
+free owner
+read borrowed

@@ -54,15 +54,78 @@ function Test-ArgumentCountGuard($Node, $ArgCount) {
     return $ref.kind -ceq 'DeclRefExpr' -and $ref.referencedDecl.id -ceq $ArgCount.id
 }
 
+function Test-UniqueIntOwner($Type) {
+    $name = $Type.desugaredQualType ?? $Type.qualType
+    $name -cmatch '^std::unique_ptr<int(?:, std::default_delete<int>)?>$'
+}
+
+function Test-MakeUniqueInt($Node, [string] $Source) {
+    if ($Node.kind -ceq 'ExprWithCleanups') {
+        $Node = Get-ChildNode $Node 'CXXBindTemporaryExpr'
+    }
+    if ($Node.kind -ceq 'CXXBindTemporaryExpr') {
+        $Node = Get-ChildNode $Node 'CallExpr'
+    }
+    if ($Node.kind -cne 'CallExpr' -or $Node.inner.Count -ne 2 -or
+        !(Test-UniqueIntOwner $Node.type)) { return $false }
+    $callee = Get-ChildNode $Node.inner[0] 'DeclRefExpr'
+    $literal = Get-ChildNode $Node.inner[1] 'IntegerLiteral'
+    $begin = $callee.range.begin
+    $end = $callee.range.end
+    if ($callee.referencedDecl.kind -cne 'FunctionDecl' -or
+        $callee.referencedDecl.name -cne 'make_unique' -or
+        $literal.type.qualType -cne 'int' -or $null -eq $begin.offset -or
+        $null -eq $end.offset) { return $false }
+    $spelling = $Source.Substring($begin.offset, $end.offset + $end.tokLen - $begin.offset)
+    $spelling -cmatch '^std::make_unique\s*<\s*int\s*>$'
+}
+
+function Get-OwnerId($Member, [string] $Name, $Owners) {
+    if ($Member.kind -cne 'MemberExpr' -or $Member.name -cne $Name -or
+        $Member.isArrow -or $Member.inner.Count -ne 1) { return }
+    $ref = $Member.inner[0]
+    if ($ref.kind -ceq 'ImplicitCastExpr' -and $ref.castKind -ceq 'NoOp') {
+        $ref = Get-ChildNode $ref 'DeclRefExpr'
+    }
+    if ($ref.kind -ceq 'DeclRefExpr' -and $ref.referencedDecl.kind -ceq 'VarDecl' -and
+        $Owners.ContainsKey($ref.referencedDecl.id)) {
+        $ref.referencedDecl.id
+    }
+}
+
+function Get-BorrowedOwner($Node, $Owners, $EmptyOwners) {
+    if ($Node.kind -cne 'CXXMemberCallExpr') { return }
+    $ownerId = Get-OwnerId (Get-ChildNode $Node 'MemberExpr') 'get' $Owners
+    if ($ownerId -and !$EmptyOwners.Contains($ownerId)) {
+        $Owners[$ownerId]
+    }
+}
+
+function Expand-Block($Block) {
+    foreach ($statement in $Block.inner) {
+        $statement
+        if ($statement.kind -ceq 'CompoundStmt') {
+            Expand-Block $statement
+            @{ kind = 'ScopeExit' }
+        }
+    }
+}
+
 $source = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path).Path)
-# Keep stdin encoding unambiguous and exclude preprocessing and line splices.
-if ($source -cmatch '[^\x09\x0a\x0d\x20-\x7e]|[#\\]|\?\?') { Unsupported }
+# Allow one leading standard header for the unique_ptr subset.
+$memoryHeader = '\A[ \t]*#[ \t]*include[ \t]+<memory>[ \t]*\r?\n'
+$hasMemory = $source -cmatch $memoryHeader
+if (($hasMemory -and $Effects) -or
+    ($source -creplace $memoryHeader, '') -cmatch '[^\x09\x0a\x0d\x20-\x7e]|[#\\]|%:|\?\?') { Unsupported }
 
 $compiler = (Get-Command $Clang -CommandType Application -TotalCount 1).Source
 $json = $source | & $compiler --driver-mode=g++ -std=c++17 -fsyntax-only -Xclang -ast-dump=json -x c++ -
 if ($LASTEXITCODE -ne 0) { Unsupported }
 $ast = ($json -join "`n") | ConvertFrom-Json
-$decls = @($ast.inner | Where-Object { -not $_.isImplicit })
+$decls = @($ast.inner | Where-Object {
+    $location = $_.loc.expansionLoc ?? $_.loc
+    !$_.isImplicit -and !$location.includedFrom
+})
 $mains = @($decls | Where-Object { $_.name -ceq 'main' })
 if ($mains.Count -ne 1 -or (!$Effects -and $decls.Count -ne 1)) { Unsupported }
 $main = $mains[0]
@@ -87,34 +150,88 @@ if ($main.type.qualType -ceq 'int ()') {
 if ($body.kind -cne 'CompoundStmt' -or $body.inner.Count -eq 0) { Unsupported }
 
 $pointers = @{}
+$pointerNames = @{}
+$owners = @{}
+$emptyOwners = [System.Collections.Generic.HashSet[string]]::new()
+$usedNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$scopes = [System.Collections.Generic.Stack[System.Collections.Generic.List[string]]]::new()
+$scopes.Push([System.Collections.Generic.List[string]]::new())
 $values = @{}
 $ir = [System.Collections.Generic.List[string]]::new()
 $conditionalFree = -1
-$statements = @($body.inner)
+$statements = if ($hasMemory) { @(Expand-Block $body) } else { @($body.inner) }
+$statements = @($statements)
 for ($i = 0; $i -lt $statements.Count; $i++) {
     $statement = $statements[$i]
-    if ($statement.kind -ceq 'DeclStmt') {
+    if ($hasMemory -and $statement.kind -ceq 'CompoundStmt') {
+        $scopes.Push([System.Collections.Generic.List[string]]::new())
+    } elseif ($hasMemory -and $statement.kind -ceq 'ScopeExit') {
+        $localOwners = $scopes.Pop()
+        for ($j = $localOwners.Count - 1; $j -ge 0; $j--) {
+            $ownerId = $localOwners[$j]
+            if (!$emptyOwners.Remove($ownerId)) { $ir.Add("free $($owners[$ownerId])") }
+            $owners.Remove($ownerId)
+        }
+    } elseif ($statement.kind -ceq 'DeclStmt') {
         $var = Get-ChildNode $statement 'VarDecl'
         if (!$var -or $var.storageClass -or $var.tls -or $var.inner.Count -ne 1 -or
             $var.name -cnotmatch '^[A-Za-z_][A-Za-z_0-9]*$') { Unsupported }
         $init = $var.inner[0]
-        if ($var.type.qualType -ceq 'int *') {
+        $name = $var.name
+        if ($hasMemory -and !$usedNames.Add($name)) {
+            # Use a name that cannot collide with a C++ identifier.
+            $name = "0_$i"
+        }
+        if ($hasMemory -and (Test-UniqueIntOwner $var.type)) {
+            if (!(Test-MakeUniqueInt $init $source)) { Unsupported }
+            $owners[$var.id] = $name
+            $scopes.Peek().Add($var.id)
+            $ir.Add("alloc $name")
+        } elseif ($var.type.qualType -ceq 'int *') {
+            $pointerNames[$var.id] = $name
+            if ($hasMemory -and $init.kind -ceq 'ImplicitCastExpr' -and
+                $init.castKind -ceq 'NullToPointer' -and
+                (Get-ChildNode $init 'CXXNullPtrLiteralExpr')) {
+                continue
+            }
             if ($init.kind -ceq 'CXXNewExpr' -and $init.type.qualType -ceq 'int *' -and
                 !$init.isArray -and !$init.isPlacement -and (Get-ChildNode $init 'IntegerLiteral')) {
-                $ir.Add("alloc $($var.name)")
+                $ir.Add("alloc $name")
             } else {
                 $alias = Get-LocalName $init $pointers
+                if (!$alias -and $hasMemory) {
+                    $alias = Get-BorrowedOwner $init $owners $emptyOwners
+                }
                 if (!$alias) { Unsupported }
-                $ir.Add("alias $($var.name) $alias")
+                $ir.Add("alias $name $alias")
             }
-            $pointers[$var.id] = $var.name
+            $pointers[$var.id] = $name
         } elseif ($var.type.qualType -ceq 'int') {
             $ptr = Get-ReadPointer $init $pointers
             if (!$ptr) { Unsupported }
             $ir.Add("read $ptr")
             $values[$var.id] = $var.name
         } else { Unsupported }
+    } elseif ($hasMemory -and $statement.kind -ceq 'BinaryOperator' -and
+        $statement.opcode -ceq '=' -and $statement.inner.Count -eq 2) {
+        $target = $statement.inner[0]
+        if ($target.kind -cne 'DeclRefExpr' -or $target.referencedDecl.kind -cne 'VarDecl') {
+            Unsupported
+        }
+        $targetId = $target.referencedDecl.id
+        $name = $pointerNames[$targetId]
+        $alias = Get-BorrowedOwner $statement.inner[1] $owners $emptyOwners
+        if (!$name -or !$alias) { Unsupported }
+        $pointers[$targetId] = $name
+        $ir.Add("alias $name $alias")
+    } elseif ($hasMemory -and $statement.kind -ceq 'CXXMemberCallExpr') {
+        if ($statement.inner.Count -ne 2 -or
+            $statement.inner[1].kind -cne 'CXXDefaultArgExpr') { Unsupported }
+        $ownerId = Get-OwnerId $statement.inner[0] 'reset' $owners
+        if (!$ownerId) { Unsupported }
+        if ($emptyOwners.Add($ownerId)) { $ir.Add("free $($owners[$ownerId])") }
     } elseif ($statement.kind -ceq 'CXXDeleteExpr') {
+        if ($hasMemory) { Unsupported }
         $ptr = Get-FreePointer $statement $pointers
         if (!$ptr) { Unsupported }
         $ir.Add("free $ptr")
@@ -129,6 +246,7 @@ for ($i = 0; $i -lt $statements.Count; $i++) {
         if (!$name -or !$ptr) { Unsupported }
         $ir.Add("call $name $ptr")
     } elseif ($statement.kind -ceq 'IfStmt') {
+        if ($hasMemory) { Unsupported }
         if ($conditionalFree -ge 0 -or $statement.inner.Count -ne 2 -or
             !(Test-ArgumentCountGuard $statement.inner[0] $argCount)) { Unsupported }
         $ptr = Get-FreePointer $statement.inner[1] $pointers
