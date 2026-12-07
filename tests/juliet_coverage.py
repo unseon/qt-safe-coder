@@ -17,11 +17,12 @@ REPO = Path(__file__).resolve().parents[1]
 TEST_DIRS = {
     "415": "CWE415_Double_Free",
     "416": "CWE416_Use_After_Free",
+    "476": "CWE476_NULL_Pointer_Dereference",
     "590": "CWE590_Free_Memory_Not_on_Heap",
     "761": "CWE761_Free_Pointer_Not_at_Start_of_Buffer",
     "762": "CWE762_Mismatched_Memory_Management_Routines",
 }
-CHECKER_MODES = {"415": "--double-free", "416": "--paths", "590": "--non-heap-free", "761": "--interior-free", "762": "--mismatched-free"}
+CHECKER_MODES = {"415": "--double-free", "416": "--paths", "476": "--null-deref", "590": "--non-heap-free", "761": "--interior-free", "762": "--mismatched-free"}
 
 
 def read_cases(suite, cwe="416"):
@@ -36,7 +37,7 @@ def evaluate(args, scratch, case, entry):
     files = tuple(file for file in case if not file.endswith(".h"))
     if not files:
         return (";".join(case), "multi-file", entry, "UNSUPPORTED", "no translation unit in the case")
-    variants = "1234" if args.cwe in ("590", "761", "762") else "134"
+    variants = "1234" if args.cwe in ("476", "590", "761", "762") else "134"
     class_source = rf"(.+_8[{variants}])a\.cpp"
     source_name = next((file for file in files if re.fullmatch(class_source, file)), files[0])
     class_group = re.fullmatch(class_source, source_name)
@@ -62,7 +63,7 @@ def evaluate(args, scratch, case, entry):
             companions += ["--companion", str(args.sources[name])]
     if source is None:
         return (";".join(case), form, entry, "UNSUPPORTED", "source is absent from the archive")
-    lowering_flags = {"590": ["--storage-origin"], "761": ["--pointer-offsets"], "762": ["--allocation-family"]}.get(args.cwe, [])
+    lowering_flags = {"476": ["--null-deref"], "590": ["--storage-origin"], "761": ["--pointer-offsets"], "762": ["--allocation-family"]}.get(args.cwe, [])
     try:
         translated = subprocess.run(
             [sys.executable, str(REPO / "tools/juliet_to_ir.py"), str(source),
@@ -73,7 +74,7 @@ def evaluate(args, scratch, case, entry):
         if translated.returncode == 2 and translated.stdout.strip() == "unsupported":
             status = "COMPILER_ERROR" if "returned non-zero exit status" in translated.stderr else "UNKNOWN"
             message = detail[-1] if detail else ""
-            if args.cwe in ("590", "761", "762") and status == "UNKNOWN":
+            if args.cwe in ("476", "590", "761", "762") and status == "UNKNOWN":
                 message = f"U100 source could not be lowered: {message}"
             return (";".join(case), form, entry, status, message)
         if translated.returncode or not translated.stdout.strip():
@@ -87,7 +88,8 @@ def evaluate(args, scratch, case, entry):
         )
         verdict = result.stdout.strip()
         if (verdict, result.returncode) in (("PASS", 0), ("FAIL", 1), ("UNKNOWN", 2)):
-            return (";".join(case), form, entry, verdict, result.stderr.strip() if verdict == "UNKNOWN" else "")
+            detail = result.stderr.strip() if verdict == "UNKNOWN" or args.cwe == "476" else ""
+            return (";".join(case), form, entry, verdict, detail)
         return (";".join(case), form, entry, "ERROR", result.stderr.strip())
     except subprocess.TimeoutExpired:
         return (";".join(case), form, entry, "TIMEOUT", "analysis exceeded the time limit")

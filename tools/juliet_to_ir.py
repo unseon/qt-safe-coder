@@ -170,7 +170,8 @@ def lower(args):
     entry = [fn["id"] for fn in units[0][0].values() if fn.get("name") == entry_name]
     require(len(entry) == 1, "the requested entry point is missing or ambiguous")
     return lower_program(units, entry[0], track_allocation_family=args.allocation_family,
-                         track_pointer_offsets=args.pointer_offsets, track_storage_origin=args.storage_origin)
+                         track_pointer_offsets=args.pointer_offsets, track_storage_origin=args.storage_origin,
+                         track_null=args.null_deref)
 
 
 def main():
@@ -184,6 +185,7 @@ def main():
                         help="preserve allocation and release families in IR")
     parser.add_argument("--pointer-offsets", action="store_true", help="preserve pointer offsets in IR")
     parser.add_argument("--storage-origin", action="store_true", help="preserve non-heap storage origins in IR")
+    parser.add_argument("--null-deref", action="store_true", help="preserve proven null values at dereferences")
     args = parser.parse_args()
     try:
         print(lower(args))

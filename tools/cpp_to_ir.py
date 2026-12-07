@@ -35,6 +35,14 @@ class PointerReturn(Exception):
         self.binding = binding
 
 
+class PathTerminated(Exception):
+    """Ends a path at a modeled process exit."""
+
+
+class NullDereference(Exception):
+    """Ends a path at a dereference of a proven null value."""
+
+
 class OwnerLifetimeFault(Exception):
     """Stop lowering a path after emitting an access to a freed owner buffer."""
 
@@ -154,6 +162,7 @@ class Lower:
         self.track_allocation_family = False
         self.track_pointer_offsets = False
         self.track_storage_origin = False
+        self.track_null = False
         self.scalar_storage = set()
         self.static_storage = set()
         self.non_heap_objects = set()
@@ -229,9 +238,10 @@ class Lower:
         if is_null_pointer(expr):
             return None, 0, False
         expr = unwrap_temporary(expr, {"ExprWithCleanups"})
-        if self.track_storage_origin and expr.get("castKind") == "ArrayToPointerDecay":
-            require(len(inner(expr)) == 1, "unsupported array decay")
-            expr, = inner(expr)
+        if self.track_storage_origin:
+            expr = unwrap_temporary(expr, {"ParenExpr"})
+            while expr.get("castKind") in ("ArrayToPointerDecay", "NoOp") and len(inner(expr)) == 1:
+                expr, = inner(expr)
         expr = strip_implicit(expr)
         if (self.track_storage_origin and kind(expr) == "UnaryOperator"
                 and expr.get("opcode") == "&" and len(inner(expr)) == 1):
@@ -240,6 +250,17 @@ class Lower:
             require(name and not array and source in self.scalar_storage,
                     "expected the address of a modeled scalar object")
             return name, extent, False
+        if self.track_null and kind(expr) == "StringLiteral":
+            raw = expr["value"].removeprefix("L")
+            try:
+                value = json.loads(raw)
+            except ValueError as exc:
+                raise Unsupported("unsupported string literal encoding") from exc
+            require(value.isascii(), "expected an ASCII string literal")
+            bindings = {}
+            name = self.allocate(bindings, "literal", len(value) + 1, True, "non-heap")
+            self.character_values[name] = dict(enumerate(value.encode("ascii") + b"\0"))
+            return bindings["literal"]
         if self.track_pointer_offsets and kind(expr) == "BinaryOperator" and expr.get("opcode") in ("+", "-"):
             operator = expr["opcode"]
             left, right = binary(expr, operator)
@@ -814,6 +835,13 @@ class Lower:
                     return self.input_choice()
             return self.scalar_value(node, pointers, indices) != 0
         left, right = binary(node, operator)
+        if self.track_null and operator in ("&", "|"):
+            a, b = (self.offset_condition(arg, pointers, indices) for arg in (left, right))
+            # Only boolean-valued operands can be interpreted as truth values here.
+            require(all(kind(strip_implicit(arg)) == "BinaryOperator"
+                        and strip_implicit(arg).get("opcode") in ("==", "!=")
+                        for arg in (left, right)), "unsupported non-boolean bitwise condition")
+            return a & b if operator == "&" else a | b
         if operator == "&&":
             return self.offset_condition(left, pointers, indices) and self.offset_condition(right, pointers, indices)
         if operator == "||":
@@ -977,11 +1005,15 @@ class Lower:
                 case "/":
                     require(left >= 0 and right > 0, "unsupported division operands")
                     return left // right
+        if self.track_null and kind(node) == "MemberExpr" and node.get("isArrow") and len(operands) == 1:
+            self.require_nonnull(self.pointer_value(operands[0], pointers, indices))
         if kind(node) == "ArraySubscriptExpr":
             name, index = self.array_position(node, pointers, indices)
         elif kind(node) == "UnaryOperator" and node.get("opcode") == "*":
             ptr, = operands
-            name, extent, _ = self.pointer_value(ptr, pointers, indices)
+            binding = self.pointer_value(ptr, pointers, indices)
+            self.require_nonnull(binding)
+            name, extent, _ = binding
             name, index = self.character_position(name, extent, 0)
         elif kind(node) == "CallExpr" and operands:
             callee = self.libc.get(declaration_id(operands[0]))
@@ -1011,7 +1043,7 @@ class Lower:
                 and node.get("opcode") in ("++", "--"), "unsupported loop increment")
         target = declaration_id(parts[0])
         delta = 1 if node["opcode"] == "++" else -1
-        if target in pointers:
+        if target in pointers and target not in counters:
             pointers[target] = self.shift_pointer(pointers[target], delta)
         else:
             require(target in counters and target in self.integers, "expected an initialized loop counter")
@@ -1093,12 +1125,22 @@ class Lower:
             self.step_loop(increment, pointers, counters, indices)
         raise Unsupported("loop exceeded the modeled iteration bound")
 
+    def require_nonnull(self, binding):
+        name, extent, _ = binding
+        if self.track_null and name is None and extent == 0:
+            label = f"object_{self.next_slot}"
+            self.ir.extend((f"alloc-null {label}", f"read {label}"))
+            raise NullDereference
+
     def array_position(self, expr, pointers, indices):
         base, subscript = inner(expr)
         if self.track_storage_origin and base.get("castKind") == "ArrayToPointerDecay":
             require(len(inner(base)) == 1, "unsupported array base")
             base, = inner(base)
-        name, extent, is_array = pointers.get(declaration_id(base), (None, 0, False))
+        binding = self.pointer_value(base, pointers, indices) if self.track_null else (
+            pointers.get(declaration_id(base), (None, 0, False)))
+        self.require_nonnull(binding)
+        name, extent, is_array = binding
         if self.track_pointer_offsets:
             require(is_array, "expected a tracked array")
             return self.character_position(name, extent, self.scalar_value(subscript, pointers, indices))
@@ -1123,7 +1165,10 @@ class Lower:
         if (kind(expr) == "UnaryOperator" and expr.get("opcode") == "*" and len(operands) == 1
                 or direct and kind(expr) == "DeclRefExpr"):
             ptr = expr if direct else operands[0]
-            name, extent, is_array = pointers.get(declaration_id(ptr), (None, 0, False))
+            binding = self.pointer_value(ptr, pointers, indices) if self.track_null else (
+                pointers.get(declaration_id(ptr), (None, 0, False)))
+            self.require_nonnull(binding)
+            name, extent, is_array = binding
             if self.track_pointer_offsets and is_array:
                 name, _ = self.character_position(name, extent, 0)
                 return name
@@ -1149,7 +1194,10 @@ class Lower:
             require(strip_implicit(node).get("type", {}).get("qualType") == pointer_type,
                     "unexpected string element type")
         ref = strip_implicit(node)
-        name, extent, array = pointers.get(declaration_id(ref), (None, 0, False))
+        binding = self.pointer_value(ref, pointers) if self.track_null else (
+            pointers.get(declaration_id(ref), (None, 0, False)))
+        self.require_nonnull(binding)
+        name, extent, array = binding
         require(name and array, "expected a bound character array")
         return name, extent
 
@@ -1526,6 +1574,14 @@ class Lower:
             require(kind(size) == "UnaryExprOrTypeTraitExpr" and size.get("name") == "sizeof"
                     and size.get("argType", {}).get("qualType") == ptr_type.removesuffix(" *"),
                     "expected allocation size to match the pointer element type")
+        if self.track_null and family == "malloc":
+            extent = self.constant(count) if count is not None else 1
+            require(1 <= extent <= 100, "allocation exceeds the modeled bound")
+            if self.input_choice():
+                self.malloc_objects.add(self.allocate(pointers, target, extent, True, "malloc"))
+            else:
+                pointers[target] = (None, 0, False)
+            return 1
         require(kind(following) == "IfStmt" and len(inner(following)) == 2,
                 "malloc must be followed by a terminating null check")
         condition, failure = inner(following)
@@ -1543,7 +1599,7 @@ class Lower:
         require(len(failure_steps) == 1, "expected a terminating allocation failure block")
         self.require_allocation_failure_exit(failure_steps[0])
         self.malloc_objects.add(self.allocate(pointers, target, self.constant(count) if count is not None else 1, True, "malloc"))
-        return True
+        return 2
 
     def require_allocation_failure_exit(self, exit_call):
         exit_args = inner(exit_call)
@@ -1560,6 +1616,9 @@ class Lower:
     def lower_new(self, expr, pointers, target):
         require(kind(expr) == "CXXNewExpr", "unsupported allocation")
         placement = bool(expr.get("isPlacement"))
+        if self.track_null and not placement:
+            signature = expr.get("operatorNewDecl", {}).get("type", {}).get("qualType", "")
+            require(signature and "noexcept" not in signature, "nullable operator new is unmodeled")
         if placement:
             require(self.track_storage_origin and
                     self.libc.get(expr.get("operatorNewDecl", {}).get("id")) == "identity-placement-new",
@@ -1616,9 +1675,9 @@ class Lower:
                     target = stmt.get("targetLabelDeclId")
                     require(target in labels, "goto across scope boundaries is unsupported")
                     i = labels[target]
-                elif self.guarded_libc_allocation(stmt, children[i + 1] if i + 1 < len(children) else {},
-                                         local_pointers):
-                    i += 2
+                elif consumed := self.guarded_libc_allocation(
+                        stmt, children[i + 1] if i + 1 < len(children) else {}, local_pointers):
+                    i += consumed
                 else:
                     try:
                         self.statement(stmt, local_pointers, local_counters, indices)
@@ -1693,7 +1752,7 @@ class Lower:
                         if self.track_storage_origin and kind(expr) == "CXXNewExpr":
                             self.lower_new(expr, pointers, decl["id"])
                             continue
-                        if self.track_storage_origin and expr.get("castKind") == "ArrayToPointerDecay":
+                        if self.track_storage_origin and expr.get("castKind") in ("ArrayToPointerDecay", "NoOp"):
                             pointers[decl["id"]] = self.pointer_value(expr, pointers)
                             continue
                         expr = strip_implicit(expr)
@@ -1705,6 +1764,8 @@ class Lower:
                             else:
                                 slot_type, binding = self.pointer_addresses.get(address_id, (None, None))
                             require(slot_type == decl_type, "pointer slot has an incompatible type")
+                            if self.track_null and address_id in self.local_slot_addresses and binding == (None, None, False):
+                                raise Unsupported("uninitialized local pointer read through a pointer slot")
                             require(binding is not None and binding[1] is not None,
                                     "expected an initialized pointer slot")
                             pointers[decl["id"]] = binding
@@ -1820,7 +1881,7 @@ class Lower:
                     pointers[target] = self.call_pointer_helper(rhs, pointers, lhs["type"]["qualType"])
                 elif self.track_storage_origin and (
                         kind(rhs) == "UnaryOperator" and rhs.get("opcode") == "&"
-                        or kind(rhs) == "ImplicitCastExpr" and rhs.get("castKind") == "ArrayToPointerDecay"):
+                        or rhs.get("castKind") in ("ArrayToPointerDecay", "NoOp")):
                     pointers[target] = self.pointer_value(rhs, pointers, indices)
                 elif self.track_storage_origin and self.lower_stack_allocation(rhs, pointers, target):
                     return
@@ -2036,6 +2097,10 @@ class Lower:
                                 and kind(inner(literal_arg)[0]) == "StringLiteral"):
                             return
                     expr = strip_implicit(arg)
+                    if self.track_null and (is_null_pointer(arg) or (
+                            kind(expr) == "DeclRefExpr" and self.pointer_value(expr, pointers)[0] is None)):
+                        # The supplied string-printer contract guards null before reading.
+                        return
                     if kind(expr) == "MemberExpr" and len(inner(expr)) == 1:
                         owner = declaration_id(inner(expr)[0])
                         require(owner in self.owners and self.printers[callee] == "char *",
@@ -2063,6 +2128,10 @@ class Lower:
                         self.ir.append(f"read {name}")
                 else:
                     self.access(arg, pointers, indices)
+            elif self.track_null and self.libc.get(callee) == "exit":
+                require(len(children) == 2, "unsupported exit call")
+                self.scalar_value(children[1], pointers, indices)
+                raise PathTerminated
             elif self.track_pointer_offsets and self.libc.get(callee) == "close":
                 require(len(children) == 2, "expected one descriptor to close")
                 descriptor = self.scalar_value(children[1], pointers, indices)
@@ -2381,7 +2450,7 @@ def prepare_translation_unit(ast, source, source_nodes, local_declarations, pref
 
 
 def lower_program(units, entry, *, track_allocation_family=False, track_pointer_offsets=False,
-                  track_storage_origin=False):
+                  track_storage_origin=False, track_null=False):
     """Lower the selected entry and serialize its modeled paths."""
     (functions, printer_names, integers, predicates, record_fields, fills, libc,
      owner_records, globals_by_id, pointer_record_fields, companion_records, companion_methods, record_pointer_aliases) = (
@@ -2420,8 +2489,9 @@ def lower_program(units, entry, *, track_allocation_family=False, track_pointer_
     while pending:
         choices = pending.pop()
         analysis = Lower(functions, printer_names, dict(integers), predicates, record_fields, fills, libc)
-        analysis.track_storage_origin = track_storage_origin
-        analysis.track_pointer_offsets = track_pointer_offsets or track_storage_origin
+        analysis.track_null = track_null
+        analysis.track_storage_origin = track_storage_origin or track_null
+        analysis.track_pointer_offsets = track_pointer_offsets or analysis.track_storage_origin
         analysis.track_allocation_family = track_allocation_family or analysis.track_pointer_offsets
         analysis.owner_records = owner_records
         analysis.record_pointer_aliases = record_pointer_aliases
@@ -2439,10 +2509,12 @@ def lower_program(units, entry, *, track_allocation_family=False, track_pointer_
             pending.extend((choices + (False,), choices + (True,)))
         except ExternalInputRemainder:
             paths.append((*analysis.ir, "unsupported external-input"))
-        except OwnerLifetimeFault:
+        except (OwnerLifetimeFault, NullDereference):
             paths.append(tuple(analysis.ir))
+        except PathTerminated:
+            paths.append(tuple(analysis.ir) or ("noop",))
         else:
-            paths.append(tuple(analysis.ir))
+            paths.append(tuple(analysis.ir) or (("noop",) if track_null else ()))
     # A path with no lifetime operations cannot reach a UAF.
     distinct = dict.fromkeys(path for path in paths if path)
     require(distinct, "no modeled lifetime operations")

@@ -15,13 +15,19 @@ with TemporaryDirectory() as directory:
         "void stack_storage() { int value; int *p = &value; delete p; }\n"
         "void static_storage() { static int values[2]; int *p = values; delete[] p; }\n"
         "void record_storage() { Pair value; value.first = 1; Pair *p = &value; delete p; }\n"
+        "void known_null() { int *p = nullptr; *p = 1; }\n"
+        "void loop_null() { int i; int *p = nullptr; for (i = 0; i < 1; i++) {} *p = 1; }\n"
+        "void guarded_null() { int *p = nullptr; if (p) *p = 1; }\n"
         "void placement_storage() { char buffer[1]; char *p = new (buffer) char; delete p; }\n"
     )
     ast = read_ast("clang", source, source.parent)
-    entries = [node for node in inner(ast) if kind(node) == "FunctionDecl"
-               and node.get("name") in {"sample", "stack_storage", "static_storage", "record_storage", "placement_storage"}]
-    entries = {node["name"]: node for node in entries}
-    assert set(entries) == {"sample", "stack_storage", "static_storage", "record_storage", "placement_storage"}
+    expected_entries = {
+        "sample", "stack_storage", "static_storage", "record_storage", "placement_storage",
+        "known_null", "guarded_null", "loop_null",
+    }
+    entries = {node["name"]: node for node in inner(ast)
+               if kind(node) == "FunctionDecl" and node.get("name") in expected_entries}
+    assert set(entries) == expected_entries
     fields = trivial_scalar_record_fields([
         (node, "Pair *") for node in inner(ast)
         if kind(node) == "CXXRecordDecl" and node.get("name") == "Pair"
@@ -42,4 +48,11 @@ with TemporaryDirectory() as directory:
     )
     assert lower_program([unit], entries["placement_storage"]["id"], track_storage_origin=True) == (
         "alloc-non-heap object_0\nrelease-family object_0 new"
+    )
+    assert lower_program([unit], entries["known_null"]["id"], track_null=True) == (
+        "alloc-null object_0\nread object_0"
+    )
+    assert lower_program([unit], entries["guarded_null"]["id"], track_null=True) == "noop"
+    assert lower_program([unit], entries["loop_null"]["id"], track_null=True) == (
+        "alloc-non-heap object_0\nalloc-null object_1\nread object_1"
     )

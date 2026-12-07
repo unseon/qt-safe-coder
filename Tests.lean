@@ -207,3 +207,20 @@ example : checkAllocationPaths
 
 #print axioms QtSafeCoder.checkNonHeapRelease_sound
 #print axioms QtSafeCoder.checkNonHeapReleasePaths_sound
+
+example : checkAllocationPaths
+    [[.alloc "p" .nullValue, .base (.alias "q" "p"), .base (.read "q")]]
+    false false true = .fail := rfl
+
+example : checkAllocationPaths
+    [[.alloc "p" .nullValue, .alloc "p" .malloc, .base (.read "p")]]
+    false false true = .pass := rfl
+
+example : checkAllocationPaths
+    [[.base (.read "unknown")]] false false true = .unknown := rfl
+
+example : checkAllocationPaths
+    [[.noop], [.alloc "p" .nullValue, .overapproximate, .base (.read "p")]]
+    false false true = .unknown := rfl
+
+#print axioms QtSafeCoder.checkNullDereferencePaths_sound
