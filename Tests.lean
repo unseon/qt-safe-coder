@@ -1,0 +1,28 @@
+import QtSafeCoder
+
+open QtSafeCoder
+
+example : check [] = .pass := rfl
+
+example : check [.alloc "p", .alias "q" "p", .read "q", .free "p"] = .pass := rfl
+
+def danglingAlias : Program := [.alloc "p", .alias "q" "p", .free "p", .read "q"]
+
+example : check danglingAlias = .fail := rfl
+
+example : ReachesUAF initial danglingAlias :=
+  .later .alloc (.later (.alias rfl) (.later (.free rfl rfl) (.here (.uaf rfl rfl))))
+
+example : check [.alloc "p", .alias "q" "p", .free "q", .read "p"] = .fail := rfl
+
+example : check [.alloc "p", .alias "q" "p", .free "p", .alloc "p", .read "q"] = .fail := rfl
+
+example : check [.alloc "p", .alias "q" "p", .free "p", .alloc "p", .read "p"] = .pass := rfl
+
+example : check [.alloc "p", .alias "q" "p", .alloc "p", .free "q", .read "p"] = .pass := rfl
+
+example : check [.read "unbound"] = .unknown := rfl
+example : check [.alloc "p", .free "p", .free "p"] = .unknown := rfl
+example : check [.unsupported, .alloc "p", .free "p", .read "p"] = .unknown := rfl
+
+#print axioms QtSafeCoder.check_sound
