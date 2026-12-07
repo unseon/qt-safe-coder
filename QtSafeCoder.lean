@@ -123,4 +123,21 @@ theorem check_sound (accepted : check program = .pass) : ¬ ReachesUAF initial p
   rw [accepted] at rejected
   cases rejected
 
+/-- Each path starts from the same initial state. FAIL takes precedence. -/
+def checkPaths (paths : List Program) : Verdict :=
+  if paths.any (fun path => decide (check path = .fail)) then .fail
+  else if !paths.isEmpty && paths.all (fun path => decide (check path = .pass)) then .pass
+  else .unknown
+
+theorem checkPaths_sound (accepted : checkPaths paths = .pass) (member : path ∈ paths) :
+    ¬ ReachesUAF initial path := by
+  unfold checkPaths at accepted
+  split at accepted
+  · contradiction
+  · split at accepted
+    · rename_i allPassed
+      have passed := (Bool.and_eq_true_iff.mp allPassed).2
+      exact check_sound (of_decide_eq_true ((List.all_eq_true.mp passed) path member))
+    · contradiction
+
 end QtSafeCoder

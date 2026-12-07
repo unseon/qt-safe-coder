@@ -38,6 +38,21 @@ function Get-ReadPointer($Node, $Pointers) {
     }
 }
 
+function Get-FreePointer($Node, $Pointers) {
+    if ($Node.kind -ceq 'CXXDeleteExpr' -and !$Node.isArray -and $Node.inner.Count -eq 1) {
+        Get-LocalName $Node.inner[0] $Pointers
+    }
+}
+
+function Test-ArgumentCountGuard($Node, $ArgCount) {
+    if (!$ArgCount -or $Node.kind -cne 'BinaryOperator' -or $Node.opcode -cne '>' -or
+        $Node.inner.Count -ne 2 -or $Node.inner[1].kind -cne 'IntegerLiteral') {
+        return $false
+    }
+    $ref = Get-ValueNode $Node.inner[0]
+    return $ref.kind -ceq 'DeclRefExpr' -and $ref.referencedDecl.id -ceq $ArgCount.id
+}
+
 $source = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path).Path)
 # Keep stdin encoding unambiguous and exclude preprocessing and line splices.
 if ($source -cmatch '[^\x09\x0a\x0d\x20-\x7e]|[#\\]|\?\?') { Unsupported }
@@ -49,14 +64,21 @@ $ast = ($json -join "`n") | ConvertFrom-Json
 $decls = @($ast.inner | Where-Object { -not $_.isImplicit })
 if ($decls.Count -ne 1) { Unsupported }
 $main = $decls[0]
-if ($main.kind -cne 'FunctionDecl' -or $main.name -cne 'main' -or
-    $main.type.qualType -cne 'int ()') { Unsupported }
-$body = Get-ChildNode $main 'CompoundStmt'
-if (!$body -or $body.inner.Count -eq 0) { Unsupported }
+if ($main.kind -cne 'FunctionDecl' -or $main.name -cne 'main') { Unsupported }
+$argCount = $null
+if ($main.type.qualType -ceq 'int ()') {
+    $body = Get-ChildNode $main 'CompoundStmt'
+} elseif ($main.type.qualType -ceq 'int (int, char **)' -and $main.inner.Count -eq 3 -and
+          $main.inner[0].kind -ceq 'ParmVarDecl' -and $main.inner[1].kind -ceq 'ParmVarDecl') {
+    $argCount = $main.inner[0]
+    $body = $main.inner[2]
+} else { Unsupported }
+if ($body.kind -cne 'CompoundStmt' -or $body.inner.Count -eq 0) { Unsupported }
 
 $pointers = @{}
 $values = @{}
 $ir = [System.Collections.Generic.List[string]]::new()
+$conditionalFree = -1
 $statements = @($body.inner)
 for ($i = 0; $i -lt $statements.Count; $i++) {
     $statement = $statements[$i]
@@ -82,9 +104,15 @@ for ($i = 0; $i -lt $statements.Count; $i++) {
             $values[$var.id] = $var.name
         } else { Unsupported }
     } elseif ($statement.kind -ceq 'CXXDeleteExpr') {
-        if ($statement.isArray -or $statement.inner.Count -ne 1) { Unsupported }
-        $ptr = Get-LocalName $statement.inner[0] $pointers
+        $ptr = Get-FreePointer $statement $pointers
         if (!$ptr) { Unsupported }
+        $ir.Add("free $ptr")
+    } elseif ($statement.kind -ceq 'IfStmt') {
+        if ($conditionalFree -ge 0 -or $statement.inner.Count -ne 2 -or
+            !(Test-ArgumentCountGuard $statement.inner[0] $argCount)) { Unsupported }
+        $ptr = Get-FreePointer $statement.inner[1] $pointers
+        if (!$ptr) { Unsupported }
+        $conditionalFree = $ir.Count
         $ir.Add("free $ptr")
     } elseif ($statement.kind -ceq 'ReturnStmt' -and $i -eq $statements.Count - 1) {
         if ($statement.inner.Count -ne 1) { Unsupported }
@@ -98,4 +126,10 @@ for ($i = 0; $i -lt $statements.Count; $i++) {
 }
 if ($statements[-1].kind -cne 'ReturnStmt') { Unsupported }
 
+if ($conditionalFree -ge 0) {
+    for ($i = 0; $i -lt $ir.Count; $i++) {
+        if ($i -ne $conditionalFree) { $ir[$i] }
+    }
+    '---'
+}
 $ir
