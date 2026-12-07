@@ -40,11 +40,26 @@ IR line 3 on stderr, and exits with code 1. To report Qt C++ file and line
 numbers, generate the IR with `-SourceLocations`. See the
 [frontend example](docs/clang-frontend.md#explain-a-verdict).
 
+## Juliet CWE-416 benchmark
+
+Qt Safe Coder matched all **459** Juliet 1.3 CWE-416 case pairs, with
+`PASS` on each `good` entry and `FAIL` on each `bad` entry.
+
+| Tool | UAF detections | False positives | Precision | Recall |
+| --- | ---: | ---: | ---: | ---: |
+| Qt Safe Coder | 459 / 459 | 0 | 100% | 100% |
+| Clang Static Analyzer 19.1.7 | 210 / 459 | 0 | 100% | 45.8% |
+
+Both runs start at the selected Juliet entry. Qt Safe Coder uses the
+Juliet-specific converter. Clang uses its default checkers without
+cross-translation-unit analysis. See the [benchmark report](docs/juliet-uaf.md)
+for the public dataset, file-level diagnostics, and reproduction commands.
+
 ## Documentation
 
 - [Phase 0](docs/phase-0.md) covers the IR, soundness proof, C++ translation assumptions, and research roadmap.
 - [UAF comparison](docs/uaf-comparison.md) records the Clang Static Analyzer baseline and how to reproduce it.
-- [Juliet CWE-416 benchmark](docs/juliet-uaf.md) compares Qt Safe Coder and Clang Static Analyzer on 272 single-file C++ cases and includes entry-level results and reproduction commands.
+- [Juliet test case inventory](docs/juliet-test-inventory.md) lists all 118 CWE categories and counts for the 64,123 C/C++ cases in Juliet 1.3.
 - [Clang frontend](docs/clang-frontend.md) covers supported C++ constructs, explicit paths, and function summaries.
 - The GitHub Wiki contains the Rust and MISRA C++ safety coverage comparison in [English](https://github.com/unseon/qt-safe-coder/wiki/Safety-Coverage-%E2%80%94-Comparison-with-Rust-and-MISRA-C%2B%2B) and [Korean](https://github.com/unseon/qt-safe-coder/wiki/Safety-Coverage-%E2%80%94-Rust-%EB%B0%8F-MISRA-C%2B%2B-%EB%B9%84%EA%B5%90).
 

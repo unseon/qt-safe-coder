@@ -1,5 +1,67 @@
 # Juliet C/C++ 1.3 use-after-free benchmark
 
+## Full CWE-416 manifest comparison
+
+The [Juliet test case inventory](juliet-test-inventory.md) lists counts
+for all 118 CWE categories in the C/C++ 1.3 archive.
+
+The full run compares 459 deliberately flawed entries and 459 controls
+with Clang Static Analyzer 19.1.7. The Clang column counts entries whose
+analysis emitted at least one UAF warning.
+
+| Input | Cases | Clang warnings on `bad` | Clang warnings in `good` runs | Qt Safe Coder `bad → FAIL` | Qt Safe Coder `good → PASS` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Single-file C++ | 272 | 173 | 0 | 272 | 272 |
+| Single-file C | 126 | 36 | 18 | 126 | 126 |
+| Multi-file | 61 | 1 | 0 | 61 | 61 |
+| **Total** | **459** | **210 (45.8%)** | **18** | **459** | **459** |
+
+The Clang runner uses C17 for C sources and C++17 for C++ sources, with
+default checks and the same `OMITBAD` / `OMITGOOD` build variants as the
+single-file C++ baseline. For source/sink pairs, Clang analyzes each
+translation unit independently, with no cross-translation-unit analysis
+enabled, and the runner combines the warnings by entry. Qt Safe Coder
+resolves the paired source/sink definitions. For the split
+`operator_equals_01` case, each tool selects the source containing the
+requested entry. The only Clang hit among the multi-file cases was
+`operator_equals_01`, where the UAF is visible within that source.
+
+All 18 Clang warnings counted in `good` runs point to the separate
+`helperBad` definition in the `return_freed_ptr` family. That helper
+remains in the source under `OMITBAD`. These are translation-unit
+diagnostics on the intentionally unsafe helper, outside the good entry's
+call graph. Qt Safe Coder starts at the selected entry.
+
+In a separate entry-point run, Clang analyzed only the selected `good`
+or `bad` function using `-Xclang -analyze-function -Xclang <function>`.
+Analyzer progress confirmed that all 918 selected functions ran.
+All 210 default-run detections on `bad` remained, and none of the 18
+warnings from the other functions remained in the `good` runs.
+
+| Tool | True positives | False positives | False negatives | Precision | Recall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Clang, selected entry, without cross-TU analysis | 210 | 0 | 249 | 100% | 45.8% |
+| Qt Safe Coder, selected entry | 459 | 0 | 0 | 100% | 100% |
+
+Clang warnings matched the manifest's exact flaw line in 209 of the 210
+detected cases. In `operator_equals_01`, Clang reported the preceding
+`strlen` read of the same freed buffer. The manifest marks the following
+`strcpy` line.
+
+- [All Qt Safe Coder verdicts](benchmarks/juliet-cwe416-full-coverage.tsv)
+- [Clang default diagnostics by case and entry](benchmarks/juliet-cwe416-full-clang.tsv)
+- [Clang diagnostics with the entry explicitly selected](benchmarks/juliet-cwe416-entry-clang.tsv)
+
+### Prior Juliet evaluations
+
+- [NIST SATE V, Appendix F, Table 66](https://doi.org/10.6028/NIST.SP.500-326)
+  reports per-CWE recall on Juliet 1.2 C/C++, including CWE-416, with
+  anonymized tool identifiers.
+- [NIST SATE IV](https://doi.org/10.6028/NIST.SP.500-297) analyzes tool
+  results on Juliet 1.0 alongside CVE-based test inputs.
+- [Wagner and Sametinger, SECRYPT 2014](https://doi.org/10.5220/0005032902440252)
+  compare security scanners using Juliet, including Cppcheck on C/C++.
+
 ## Clang comparison on all single-file C++ cases
 
 Qt Safe Coder reported UAF in **272 of 272** `bad` entries. Clang Static
@@ -36,8 +98,8 @@ these Juliet fixtures. Lean's soundness theorem applies to the modeled
 IR and the paths supplied to the checker. The published comparison
 compares default Clang against this Juliet-specific analysis.
 
-- [Full manifest coverage TSV](benchmarks/juliet-cwe416-coverage.tsv)
-- [Entry-level Clang comparison and diagnostics TSV](benchmarks/juliet-cwe416-clang.tsv)
+- [Historical coverage TSV](benchmarks/juliet-cwe416-coverage.tsv)
+- [Historical Clang diagnostics TSV](benchmarks/juliet-cwe416-clang.tsv)
 
 ### Analysis time
 
@@ -53,8 +115,10 @@ them. The Lean binary was already built.
 | Clang Static Analyzer 19.1.7 | 14.53 s |
 | Qt Safe Coder | 90.60 s |
 
-Qt Safe Coder took 6.24 times as long in this run. To repeat the
-measurement, prefix each of the two Python commands under Reproduction
+Qt Safe Coder took 6.24 times as long in this run. To reproduce these
+historical timings, use the single-file C++ coverage driver from
+[`e22ebeb`](https://github.com/unseon/qt-safe-coder/commit/e22ebeb).
+Prefix each Python command in that revision's Reproduction section
 with Bash's `time -p` and run them separately with `--jobs 3`.
 
 ## Initial six-case pilot
@@ -176,8 +240,51 @@ more than 64 paths yields UNKNOWN during conversion.
 
 This adds 14 correct pairs. All 272 single-file C++ cases now produce
 the expected pair, for 272 PASS and 272 FAIL verdicts. No attempted
-entry returned UNKNOWN. The 126 single-file C cases and 61 multi-file
-cases remain outside the converter's input scope.
+entry returned UNKNOWN. At this stage, 126 single-file C cases and 61
+multi-file cases were outside the converter's input scope.
+
+### Single-file C coverage
+
+The converter parses `.c` inputs as C17, selects the file-prefixed
+`good` and `bad` functions, and follows supported calls within the
+translation unit. The same lifetime model applies to guarded
+`malloc` and `free`, including C's null pointer casts and access to
+fields of the Juliet two-integer struct.
+
+All 108 single-file C `malloc_free` cases yield the expected good/bad
+pair. For `return_freed_ptr`, the converter follows a direct call with
+a bounded ASCII string literal, tracks the initialized characters and
+terminator, and passes the returned allocation identity back to the
+caller. The caller's read is checked against the same identity even when
+the callee already freed it. All 18 `return_freed_ptr` pairs matched the
+expected results, bringing single-file C coverage to 126 of 126.
+
+### Paired translation units
+
+The coverage runner passes the paired files in Juliet variants 62, 63 and
+64 to the converter. Each source is parsed independently. The converter
+links a declaration to a unique non-static definition with the same
+linkage name and matching function type. It models a mutable pointer
+reference, reading through the address of a pointer slot, and restoring
+that address from `void *` to its original type.
+
+All 60 cases in these three variants matched both expected verdicts.
+
+### Owning member self-assignment
+
+The manifest groups the two `operator_equals_01` translation units by
+case, with the good and bad functions defined in separate files. The
+converter selects the file that defines the requested function. It follows
+construction, direct self-assignment, and scope-exit destruction for a
+supported class owning one character array. Both operands of the
+assignment refer to the same object. The good variant's identity check
+skips the assignment body. The bad variant frees the member array and
+then reads it through `strlen` before rebinding the member. The converter
+emits that access and Lean checks the resulting path.
+
+Across the full CWE-416 manifest, all 459 cases matched both expected
+verdicts, with 459 PASS and 459 FAIL results. The Clang comparison and
+timing above cover the original 272 single-file C++ cases.
 
 ## Reproduction
 
@@ -191,7 +298,8 @@ lake build
 lake env lean Tests.lean
 bash tests/juliet-verdicts.sh /path/to/Juliet/C
 python3 tests/juliet_coverage.py /path/to/Juliet/C juliet-coverage.tsv
-python3 tests/juliet_clang_comparison.py /path/to/Juliet/C juliet-coverage.tsv juliet-clang.tsv
+python3 tests/juliet_clang_comparison.py /path/to/Juliet/C juliet-coverage.tsv juliet-clang.tsv --all-cases
+python3 tests/juliet_clang_comparison.py /path/to/Juliet/C juliet-coverage.tsv juliet-clang-entry.tsv --all-cases --entry-only
 ```
 
 To inspect one selected entry point:
@@ -202,6 +310,9 @@ source="$juliet/testcases/CWE416_Use_After_Free/CWE416_Use_After_Free__new_delet
 python3 tools/juliet_to_ir.py "$source" --support "$juliet/testcasesupport" --entry bad > juliet.ir
 lake exe qt-safe-coder --paths juliet.ir
 ```
+
+For a paired variant, pass the `a` source as the positional argument and
+the matching `b` source with `--companion` before running the checker.
 
 Clang and GCC compare the same original sources with `-std=c++17`,
 `-I "$juliet/testcasesupport"`, and `-DINCLUDEMAIN`. Add `-DOMITGOOD` for

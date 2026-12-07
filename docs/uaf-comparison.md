@@ -7,7 +7,7 @@ headers, PowerShell 7.5.4, and Lean 4.19.0. Clang Static Analyzer ran with its
 default checker set and the same Qt include paths as the Qt Safe Coder frontend.
 
 The [Juliet CWE-416 benchmark](juliet-uaf.md) compares both tools on all
-272 single-file C++ cases in that suite.
+459 cases in the Juliet 1.3 CWE-416 manifest.
 
 ## Observed results
 

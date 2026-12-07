@@ -6,6 +6,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import csv
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -28,14 +29,22 @@ def evaluate(args, scratch, case, entry):
     source_name = case[0]
     form = "multi-file" if len(case) > 1 else (
         "single-C++" if source_name.endswith(".cpp") else "single-C")
-    if form != "single-C++":
-        return (";".join(case), form, entry, "UNSUPPORTED", "requires one C++ translation unit")
-    source = args.suite / "testcases" / TEST_DIR / source_name
+    directory = args.suite / "testcases" / TEST_DIR
+    source = directory / source_name
+    companions = []
+    if form == "multi-file":
+        match = re.fullmatch(r"(.+_6[234])a\.(c|cpp)", source_name)
+        expected_companion = f"{match[1]}b.{match[2]}" if match else None
+        if source_name.endswith("_bad.cpp"):
+            expected_companion = f"{source_name.removesuffix('_bad.cpp')}_good1.cpp"
+        if len(case) != 2 or case[1] != expected_companion:
+            return (";".join(case), form, entry, "UNSUPPORTED", "requires a supported pair of translation units")
+        companions = ["--companion", str(directory / case[1])]
     try:
         translated = subprocess.run(
             [sys.executable, str(REPO / "tools/juliet_to_ir.py"), str(source),
              "--support", str(args.suite / "testcasesupport"), "--entry", entry,
-             "--clang", args.clang], capture_output=True, text=True, timeout=40,
+             "--clang", args.clang, *companions], capture_output=True, text=True, timeout=40,
         )
         detail = translated.stderr.strip().splitlines()
         if translated.returncode == 2 and translated.stdout.strip() == "unsupported":

@@ -19,18 +19,44 @@ def analyze(args, row):
     sources = args.suite / "testcases/CWE416_Use_After_Free"
     entry = row["entry"]
     omit = "-DOMITBAD" if entry == "good" else "-DOMITGOOD"
-    try:
-        result = subprocess.run(
-            [args.clang, "--analyze", "-std=c++17", "-I", str(args.suite / "testcasesupport"),
-             "-DINCLUDEMAIN", omit, "-fno-color-diagnostics", "-o", "/dev/null",
-             str(sources / row["files"])],
-            capture_output=True, text=True, timeout=60,
-        )
-        status = "ERROR" if result.returncode else "NO"
-        diagnostics = result.stderr
-    except subprocess.TimeoutExpired:
-        status = "ERROR"
-        diagnostics = "Clang analysis exceeded the time limit"
+    files = row["files"].split(";")
+    namespace = Path(files[0]).stem
+    if (len(files) == 2 and files[0].endswith("_bad.cpp")
+            and files[1] == f"{files[0].removesuffix('_bad.cpp')}_good1.cpp"):
+        namespace = namespace.removesuffix("_bad")
+        files = [files[1] if entry == "good" else files[0]]
+    elif args.entry_only and len(files) > 1:
+        namespace = namespace.removesuffix("a")
+        files = files[:1]
+    selector = ""
+    if args.entry_only:
+        selector = f"{namespace}_{entry}" if files[0].endswith(".c") else f"{namespace}::{entry}()"
+    status = "NO"
+    messages = []
+    for file in files:
+        language = ["-x", "c", "-std=c17"] if file.endswith(".c") else ["-std=c++17"]
+        analysis_flags = ["-DINCLUDEMAIN"] if not selector else [
+            "-Xclang", "-analyze-function", "-Xclang", selector,
+            "-Xclang", "-analyzer-display-progress", "-Xclang", "-analyzer-output=text",
+        ]
+        try:
+            result = subprocess.run(
+                [args.clang, "--analyze", *language, "-I", str(args.suite / "testcasesupport"),
+                 *analysis_flags, omit, "-fno-color-diagnostics", "-o", "/dev/null",
+                 str(sources / file)],
+                capture_output=True, text=True, timeout=60,
+            )
+            if result.returncode:
+                status = "ERROR"
+            if selector and not any(line.startswith("ANALYZE (Path,") and f" {selector} :" in line
+                                    for line in result.stderr.splitlines()):
+                status = "ERROR"
+                messages.append(f"Clang did not analyze {selector}")
+            messages.append(result.stderr)
+        except subprocess.TimeoutExpired:
+            status = "ERROR"
+            messages.append(f"{file}: Clang analysis exceeded the time limit")
+    diagnostics = "\n".join(messages)
 
     warnings = [line for line in diagnostics.splitlines() if ": warning:" in line]
     uaf_count = sum(bool(UAF_WARNING.search(line)) for line in warnings)
@@ -40,6 +66,8 @@ def analyze(args, row):
         diagnostics = "\n".join(warnings)
     return {
         "file": row["files"],
+        **({"case_form": row["case_form"]} if args.all_cases else {}),
+        **({"selected_function": selector} if args.entry_only else {}),
         "entry": entry,
         "qt_safe_coder": row["result"],
         "clang_uaf": status,
@@ -56,12 +84,16 @@ def main():
     parser.add_argument("output", type=Path, help="comparison TSV output path")
     parser.add_argument("--clang", default="clang++")
     parser.add_argument("--jobs", type=int, default=3)
+    parser.add_argument("--all-cases", action="store_true",
+                        help="include C and analyze each file of multi-file cases independently")
+    parser.add_argument("--entry-only", action="store_true",
+                        help="start at the selected good or bad function in its defining file")
     args = parser.parse_args()
     args.suite = args.suite.resolve()
 
     with args.coverage.open(newline="") as source:
         rows = [row for row in csv.DictReader(source, delimiter="\t")
-                if row["case_form"] == "single-C++"]
+                if args.all_cases or row["case_form"] == "single-C++"]
     if not rows:
         parser.error("coverage TSV has no single-file C++ entries")
 
