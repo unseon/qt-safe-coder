@@ -4,6 +4,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -106,6 +107,20 @@ def is_null_pointer(node):
     )
 
 
+def container_type(node):
+    canonical = node.get("type", {}).get("desugaredQualType", "")
+    match = re.fullmatch(r"std::(?:(vector|list)<([\w:]+ \*)>|(map)<int, ([\w:]+ \*)>)", canonical)
+    if match:
+        return (match[1], match[2]) if match[1] else (match[3], match[4])
+    return None
+
+
+def unwrap_temporary(node, kinds):
+    while kind(node) in kinds and len(inner(node)) == 1:
+        node = inner(node)[0]
+    return node
+
+
 def in_source(node, source, contents):
     loc = node.get("loc", {})
     offset = loc.get("offset")
@@ -153,6 +168,18 @@ class Lower:
         self.random_predicates = set()
         self.branch_choices = iter(())
         self.pointer_addresses = {}
+        self.local_slot_addresses = {}
+        self.local_references = {}
+        self.function_pointers = {}
+        self.global_pointers = {}
+        self.global_aliases = {}
+        self.pointer_arrays = {}
+        self.pointer_record_fields = {}
+        self.pointer_records = {}
+        self.containers = {}
+        self.companion_classes = {}
+        self.companion_methods = {}
+        self.companion_objects = {}
         self.owner_records = {}
         self.owners = {}
         self.owner_extents = {}
@@ -162,6 +189,7 @@ class Lower:
         expr = strip_implicit(node)
         if kind(expr) == "DeclRefExpr":
             ref = declaration_id(expr)
+            ref = self.global_aliases.get(ref, ref)
             if indices is not None and ref in indices:
                 return indices[ref]
             require(ref in self.integers, "expected a tracked integer condition")
@@ -178,9 +206,196 @@ class Lower:
             return first + second if operator == "+" else first - second
         return literal(expr)
 
-    def call_string_helper(self, call):
+    def pointer_value(self, expr, pointers):
+        if is_null_pointer(expr):
+            return None, 0, False
+        expr = strip_implicit(unwrap_temporary(expr, {"ExprWithCleanups"}))
+        if kind(expr) in ("CXXOperatorCallExpr", "CXXMemberCallExpr"):
+            values, key = self.container_element(expr)
+            require(key in values, "expected an existing container element")
+            return values[key]
+        if kind(expr) == "ArraySubscriptExpr":
+            values, index = self.pointer_array_slot(expr)
+            require(index in values, "pointer array element is uninitialized")
+            return values[index]
+        if kind(expr) == "MemberExpr":
+            owner = self.pointer_record_owner(expr)
+            binding = self.pointer_records[owner]
+            require(binding is not None, "pointer field is uninitialized")
+            return binding
+        ref = declaration_id(expr)
+        ref = self.local_references.get(ref, ref)
+        ref = self.global_aliases.get(ref, ref)
+        binding = pointers.get(ref, self.global_pointers.get(ref))
+        require(binding is not None and binding[1] is not None, "expected an initialized pointer")
+        return binding
+
+    def companion_body(self, record, method_kind, signature, binding=None, argument=None):
+        method_entry = self.companion_methods.get((record, method_kind, signature))
+        require(method_entry is not None, "missing companion class method definition")
+        method, fields = method_entry
+        body = [n for n in inner(method) if kind(n) == "CompoundStmt"]
+        params = [n for n in inner(method) if kind(n) == "ParmVarDecl"]
+        require(len(body) == 1 and len(params) == int(argument is not None)
+                and not any(kind(n) == "CXXCtorInitializer" for n in inner(method)),
+                "unsupported companion method body")
+        local = {}
+        if params:
+            local[params[0]["id"]] = argument
+        field_slot = f"field:{method['id']}"
+        if fields:
+            require(len(fields) == 1 and fields[0]["type"]["qualType"] in
+                    POINTER_TYPES | set(self.record_fields.values()), "expected one owned pointer field")
+            local[field_slot] = binding if binding is not None else (None, None, False)
+
+        def lower_member(node):
+            if kind(node) == "MemberExpr" and fields and node.get("referencedMemberDecl") == fields[0]["id"]:
+                require(len(inner(node)) == 1 and kind(inner(node)[0]) == "CXXThisExpr",
+                        "expected receiver member access")
+                return {"kind": "DeclRefExpr", "type": node["type"],
+                        "referencedDecl": {"id": field_slot, "kind": "VarDecl"}}
+            if inner(node):
+                return {**node, "inner": [lower_member(child) for child in inner(node)]}
+            return node
+
+        self.statement(lower_member(body[0]), local, set())
+        return local.get(field_slot)
+
+    def construct_companion(self, decl, initializer, pointers):
+        declared = decl["type"]["qualType"]
+        owner = decl["id"]
+        constructor = initializer
+        heap = declared.endswith(" *")
+        if heap:
+            require(kind(initializer) == "CXXNewExpr" and not initializer.get("isArray")
+                    and not initializer.get("isPlacement") and len(inner(initializer)) == 1,
+                    "expected single companion object allocation")
+            constructor = inner(initializer)[0]
+        base_ref = declared.startswith("const ") and declared.endswith(" &")
+        if base_ref:
+            constructor = unwrap_temporary(
+                initializer, {"ExprWithCleanups", "ImplicitCastExpr", "MaterializeTemporaryExpr",
+                              "CXXBindTemporaryExpr", "CXXTemporaryObjectExpr"}
+            )
+        require(kind(constructor) in ("CXXConstructExpr", "CXXTemporaryObjectExpr"),
+                "expected companion object construction")
+        record = constructor["type"]["qualType"].removeprefix("const ").split("::")[-1]
+        info = self.companion_classes.get(record)
+        require(info is not None, "unresolved companion class")
+        base, fields, trivial_dtor, _ = info
+        args = inner(constructor)
+        signature = constructor.get("ctorType", {}).get("qualType")
+        if base_ref:
+            base_info = self.companion_classes.get(base)
+            require(declared == f"const {base} &" and not fields and trivial_dtor
+                    and base_info is not None and base_info[:3] == (None, (), True)
+                    and signature == "void () noexcept" and not args,
+                    "unsupported base reference construction")
+            self.companion_objects[owner] = (record, False, None, True)
+        else:
+            require(declared == record + (" *" if heap else "") and base is None
+                    and len(fields) == len(args) == 1,
+                    "expected a concrete companion class with one owning field")
+            argument = self.pointer_value(args[0], pointers)
+            binding = self.companion_body(record, "CXXConstructorDecl", signature, argument=argument)
+            self.companion_objects[owner] = (record, heap, binding, False)
+
+    def destroy_companion(self, owner, heap):
+        record, is_heap, binding, trivial = self.companion_objects[owner]
+        require(heap == is_heap, "companion destruction does not match its storage duration")
+        if not trivial:
+            self.companion_body(record, "CXXDestructorDecl", "void ()", binding=binding)
+        del self.companion_objects[owner]
+
+    def dispatch_companion(self, node, pointers):
+        receiver, args = self.container_member(node, "action", 1)
+        owner = declaration_id(receiver)
+        require(owner in self.companion_objects, "expected a tracked virtual receiver")
+        record, heap, binding, trivial = self.companion_objects[owner]
+        require(trivial and not heap, "expected a scoped base reference")
+        argument = self.pointer_value(args[0], pointers)
+        signature = f"void ({strip_implicit(args[0])['type']['qualType']}) const"
+        base = self.companion_classes[record][0]
+        require(base and signature in self.companion_classes[base][3],
+                "expected a virtual action declared on the base class")
+        self.companion_body(record, "CXXMethodDecl", signature, binding=binding, argument=argument)
+
+    def container(self, expr):
+        expr = strip_implicit(expr)
+        ref = declaration_id(expr)
+        model = self.containers.get(ref)
+        require(model is not None and container_type(expr) == model[:2], "expected a tracked standard container")
+        return model
+
+    def container_member(self, expr, member, arity):
+        parts = inner(expr)
+        require(kind(expr) == "CXXMemberCallExpr" and len(parts) == arity + 1
+                and kind(parts[0]) == "MemberExpr" and parts[0].get("name") == member
+                and len(inner(parts[0])) == 1, f"expected a standard container {member} call")
+        return inner(parts[0])[0], parts[1:]
+
+    def container_element(self, expr):
+        if kind(expr) == "CXXMemberCallExpr":
+            receiver, _ = self.container_member(expr, "back", 0)
+            family, _, values = self.container(receiver)
+            require(family == "list" and values, "back() requires a nonempty tracked list")
+            return values, len(values) - 1
+        require(kind(expr) == "CXXOperatorCallExpr" and len(inner(expr)) == 3,
+                "expected a container subscript")
+        callee, receiver, subscript = inner(expr)
+        callee = strip_implicit(callee)
+        require(callee.get("referencedDecl", {}).get("name") == "operator[]",
+                "expected the container subscript operator")
+        family, _, values = self.container(receiver)
+        key = self.constant(unwrap_temporary(subscript, {"MaterializeTemporaryExpr"}))
+        require(family == "map" or (family == "vector" and key in values),
+                "expected an in-range vector index or a map key")
+        return values, key
+
+    def append_container(self, expr, pointers):
+        member = inner(expr)[0].get("name") if inner(expr) else None
+        if member == "push_back":
+            receiver, args = self.container_member(expr, member, 1)
+            family, _, values = self.container(receiver)
+            require(family == "list", "expected list::push_back")
+        else:
+            receiver, args = self.container_member(expr, "insert", 3)
+            family, _, values = self.container(receiver)
+            require(family == "vector" and self.constant(args[1]) == 1,
+                    "expected one vector insertion")
+            position = unwrap_temporary(args[0], {"ImplicitCastExpr", "CXXConstructExpr",
+                                                  "MaterializeTemporaryExpr"})
+            end_receiver, _ = self.container_member(position, "end", 0)
+            require(declaration_id(end_receiver) == declaration_id(receiver),
+                    "vector insert must use this vector's end iterator")
+        values[len(values)] = self.pointer_value(args[-1], pointers)
+
+    def pointer_record_owner(self, expr):
+        require(kind(expr) == "MemberExpr" and len(inner(expr)) == 1 and not expr.get("isArrow"),
+                "expected a direct field of a local pointer record")
+        base, = inner(expr)
+        type_id = base["type"].get("typeAliasDeclId")
+        owner = declaration_id(base)
+        require(owner in self.pointer_records
+                and expr.get("referencedMemberDecl") in self.pointer_record_fields.get(type_id, ((), None))[0],
+                "expected a tracked record's pointer field")
+        return owner
+
+    def pointer_array_slot(self, expr):
+        require(len(inner(expr)) == 2, "expected a pointer array subscript")
+        base, subscript = inner(expr)
+        if base.get("castKind") == "ArrayToPointerDecay" and len(inner(base)) == 1:
+            base = inner(base)[0]
+        record = self.pointer_arrays.get(declaration_id(base))
+        require(record is not None, "expected a tracked array of pointers")
+        _, extent, values = record
+        index = self.constant(subscript)
+        require(0 <= index < extent, "pointer array index out of bounds")
+        return values, index
+
+    def call_pointer_helper(self, call, pointers, return_type):
         require(kind(call) == "CallExpr" and len(inner(call)) == 2,
-                "expected a pointer-returning call with one string literal")
+                "expected a pointer-returning call with one argument")
         callee, arg = inner(call)
         target = declaration_id(callee)
         require(target in self.functions and target not in self.active,
@@ -188,18 +403,20 @@ class Lower:
         fn = self.functions[target]
         params = [n for n in inner(fn) if kind(n) == "ParmVarDecl"]
         bodies = [n for n in inner(fn) if kind(n) == "CompoundStmt"]
-        require(fn["type"]["qualType"] == "char *(char *)" and len(params) == len(bodies) == 1,
-                "unsupported string helper signature")
-        require(arg.get("castKind") == "ArrayToPointerDecay" and len(inner(arg)) == 1
-                and kind(inner(arg)[0]) == "StringLiteral", "expected a string literal argument")
-        try:
-            value = json.loads(inner(arg)[0]["value"])
-        except ValueError as exc:
-            raise Unsupported("unsupported string literal encoding") from exc
-        require(value.isascii() and "\0" not in value, "expected a plain ASCII string literal")
+        require(fn["type"]["qualType"] == f"{return_type}({return_type})"
+                and len(params) == len(bodies) == 1, "unsupported pointer helper signature")
         bindings = {}
-        name = self.allocate(bindings, params[0]["id"], len(value) + 1, True)
-        self.character_values[name] = dict(enumerate(value.encode("ascii") + b"\0"))
+        if (return_type == "char *" and arg.get("castKind") == "ArrayToPointerDecay"
+                and len(inner(arg)) == 1 and kind(inner(arg)[0]) == "StringLiteral"):
+            try:
+                value = json.loads(inner(arg)[0]["value"])
+            except ValueError as exc:
+                raise Unsupported("unsupported string literal encoding") from exc
+            require(value.isascii() and "\0" not in value, "expected a plain ASCII string literal")
+            name = self.allocate(bindings, params[0]["id"], len(value) + 1, True)
+            self.character_values[name] = dict(enumerate(value.encode("ascii") + b"\0"))
+        else:
+            bindings[params[0]["id"]] = self.pointer_value(arg, pointers)
         self.active.add(target)
         try:
             self.statement(bodies[0], bindings, set())
@@ -236,6 +453,31 @@ class Lower:
                 caller_slot = declaration_id(arg)
                 require(caller_slot in caller_pointers, "expected a tracked pointer argument")
                 bindings[param["id"]] = caller_pointers[caller_slot]
+            elif param_type in POINTER_TYPES or param_type in self.record_fields.values():
+                bindings[param["id"]] = self.pointer_value(arg, caller_pointers)
+            elif expected := container_type(param):
+                copy = unwrap_temporary(arg, {"CXXBindTemporaryExpr"})
+                require(kind(copy) == "CXXConstructExpr" and len(inner(copy)) == 1,
+                        "expected a standard container argument copy")
+                family, element, values = self.container(inner(copy)[0])
+                require((family, element) == expected, "container argument has a different type")
+                self.containers[param["id"]] = (family, element, dict(values))
+            elif (param_type.endswith("**") and arg.get("castKind") == "ArrayToPointerDecay"
+                  and len(inner(arg)) == 1):
+                record = self.pointer_arrays.get(declaration_id(inner(arg)[0]))
+                require(record and param_type == f"{record[0]}*", "expected a matching array of pointers")
+                self.pointer_arrays[param["id"]] = record
+            elif param["type"].get("typeAliasDeclId") in self.pointer_record_fields:
+                if kind(arg) == "CXXConstructExpr":
+                    require(len(inner(arg)) == 1, "expected trivial record copy construction")
+                    arg = inner(arg)[0]
+                arg = strip_implicit(arg)
+                source = declaration_id(arg)
+                expected = self.pointer_record_fields[param["type"]["typeAliasDeclId"]]
+                actual = self.pointer_record_fields.get(arg["type"].get("typeAliasDeclId"))
+                require(source in self.pointer_records and self.pointer_records[source] is not None
+                        and actual is not None and actual[1] == expected[1], "expected a compatible pointer record")
+                self.pointer_records[param["id"]] = self.pointer_records[source]
             else:
                 if param_type == "void *":
                     require(arg.get("castKind") == "BitCast" and len(inner(arg)) == 1,
@@ -333,16 +575,19 @@ class Lower:
         self.ir.append(f"alloc {name}")
         return name
 
-    def owner_field(self, expr, owner, field, parameter=None):
+    def owner_field(self, expr, owner, field, parameter=None, other_owner=None):
         expr = strip_implicit(expr)
         require(kind(expr) == "MemberExpr" and expr.get("referencedMemberDecl") == field
                 and len(inner(expr)) == 1, "expected the owning pointer member")
         base, = inner(expr)
+        if kind(base) != "CXXThisExpr" and parameter is not None and declaration_id(base) == parameter:
+            require(other_owner in self.owners, "unresolved source owner")
+            return self.owners[other_owner]
         require(kind(base) == "CXXThisExpr"
-                or declaration_id(base) in (owner, parameter), "unresolved owner identity")
+                or declaration_id(base) == owner, "unresolved owner identity")
         return self.owners[owner]
 
-    def owner_method(self, method, owner, *, literal_argument=None, self_assignment=False):
+    def owner_method(self, method, owner, *, literal_argument=None, other_owner=None, assignment=False):
         record, binding = self.owners[owner]
         fields = [n for n in inner(record) if kind(n) == "FieldDecl"]
         params = [n for n in inner(method) if kind(n) == "ParmVarDecl"]
@@ -357,7 +602,7 @@ class Lower:
             if kind(expr) == "DeclRefExpr" and declaration_id(expr) == parameter:
                 require(literal_argument is not None, "expected a known input string")
                 return literal_argument
-            _, source = self.owner_field(expr, owner, field, parameter if self_assignment else None)
+            _, source = self.owner_field(expr, owner, field, parameter, other_owner)
             require(source is not None, "expected an initialized member pointer")
             self.ir.append(f"read {source}")
             if source in self.freed_owner_buffers:
@@ -385,12 +630,16 @@ class Lower:
                     lower_stmt(parts[1])
                 else:
                     left, right = binary(cond, "!=")
-                    require(self_assignment and left.get("castKind") == "NoOp" and len(inner(left)) == 1
-                            and kind(inner(left)[0]) == "CXXThisExpr"
+                    left, right = strip_implicit(left), strip_implicit(right)
+                    if kind(right) == "CXXThisExpr":
+                        left, right = right, left
+                    require(assignment and other_owner is not None and kind(left) == "CXXThisExpr"
                             and kind(right) == "UnaryOperator" and right.get("opcode") == "&"
                             and len(inner(right)) == 1 and declaration_id(inner(right)[0]) == parameter,
                             "expected an object identity comparison")
-                    if len(parts) == 3:
+                    if owner != other_owner:
+                        lower_stmt(parts[1])
+                    elif len(parts) == 3:
                         lower_stmt(parts[2])
             elif kind(stmt) == "BinaryOperator":
                 lhs, rhs = binary(stmt, "=")
@@ -413,6 +662,9 @@ class Lower:
                 self.ir.append(f"free {binding}")
                 self.freed_owner_buffers.add(binding)
             elif kind(stmt) == "CallExpr":
+                if len(parts) == 2 and self.printers.get(declaration_id(parts[0])) == "printLine":
+                    string_bytes(parts[1])
+                    return
                 require(len(parts) == 3 and self.libc.get(declaration_id(parts[0])) == "strcpy",
                         "unsupported member function call")
                 self.owner_field(parts[1], owner, field)
@@ -426,7 +678,7 @@ class Lower:
                 raise Unsupported(f"unsupported owner method statement: {kind(stmt)}")
 
         body = inner(bodies[0])
-        if self_assignment:
+        if assignment:
             require(body and kind(body[-1]) == "ReturnStmt" and len(inner(body[-1])) == 1,
                     "expected assignment to return the receiver")
             result, = inner(body[-1])
@@ -442,6 +694,25 @@ class Lower:
         require(kind(initializer) == "CXXConstructExpr" and len(inner(initializer)) == 1,
                 "expected direct owner construction")
         arg, = inner(initializer)
+        ctor_type = initializer.get("ctorType", {}).get("qualType")
+        ctors = [fn for fn in inner(record) if kind(fn) == "CXXConstructorDecl"
+                 and fn["type"]["qualType"] == ctor_type]
+        require(len(ctors) == 1, "expected the resolved owning constructor")
+        owner = decl["id"]
+        if ctor_type.removesuffix(" noexcept") in (
+            f"void ({record['name']} &)", f"void (const {record['name']} &)",
+        ):
+            source = declaration_id(arg)
+            self.check_owner_copy(record, source)
+            if ctors[0].get("isImplicit"):
+                self.owners[owner] = self.owners[source]
+            else:
+                require(not any(kind(n) == "CXXCtorInitializer" for n in inner(ctors[0])),
+                        "unsupported member initializer")
+                self.owners[owner] = record, None
+                self.owner_method(ctors[0], owner, other_owner=source)
+            require(self.owners[owner][1], "copy did not initialize the owner")
+            return
         require(arg.get("castKind") == "ArrayToPointerDecay" and len(inner(arg)) == 1
                 and kind(inner(arg)[0]) == "StringLiteral", "expected a literal constructor argument")
         try:
@@ -449,16 +720,19 @@ class Lower:
         except ValueError as exc:
             raise Unsupported("unsupported string literal encoding") from exc
         require(value.isascii() and "\0" not in value, "expected a plain ASCII string literal")
-        ctor_type = initializer.get("ctorType", {}).get("qualType")
-        ctors = [fn for fn in inner(record) if kind(fn) == "CXXConstructorDecl"
-                 and fn["type"]["qualType"] == ctor_type]
-        require(len(ctors) == 1 and ctor_type == "void (const char *)"
+        require(ctor_type == "void (const char *)"
                 and not any(kind(n) == "CXXCtorInitializer" for n in inner(ctors[0])),
                 "unsupported owning constructor")
-        owner = decl["id"]
         self.owners[owner] = record, None
         self.owner_method(ctors[0], owner, literal_argument=value.encode("ascii") + b"\0")
         require(self.owners[owner][1], "owner constructor did not initialize the member")
+
+    def check_owner_copy(self, record, source):
+        fields = [n for n in inner(record) if kind(n) == "FieldDecl"]
+        require(source in self.owners and self.owners[source][0]["id"] == record["id"]
+                and self.owners[source][1] and not record.get("bases")
+                and len(fields) == 1 and fields[0]["type"]["qualType"] == "char *",
+                "expected copy from a matching single-buffer owner")
 
     def guarded_malloc(self, stmt, following, pointers):
         if kind(stmt) != "BinaryOperator" or stmt.get("opcode") != "=":
@@ -502,6 +776,8 @@ class Lower:
         return True
 
     def statement(self, node, pointers, counters, indices=None):
+        if kind(node) == "ExprWithCleanups" and len(inner(node)) == 1:
+            node = inner(node)[0]
         if indices is None:
             indices = {}
         children = inner(node)
@@ -510,6 +786,7 @@ class Lower:
             local_pointers = dict(pointers)
             local_counters = set(counters)
             existing_owners = set(self.owners)
+            existing_companions = set(self.companion_objects)
             labels = {stmt["declId"]: i for i, stmt in enumerate(children)
                       if kind(stmt) == "LabelStmt"}
             visited = set()
@@ -540,6 +817,9 @@ class Lower:
                     require(len(destructors) == 1, "expected an owning destructor")
                     self.owner_method(destructors[0], owner)
                     del self.owners[owner]
+            for owner in reversed(tuple(self.companion_objects)):
+                if owner not in existing_companions and not self.companion_objects[owner][1]:
+                    self.destroy_companion(owner, False)
         elif node_kind == "DeclStmt":
             require(children, "empty declaration statement")
             for decl in children:
@@ -548,20 +828,68 @@ class Lower:
                 decl_type = decl["type"]["qualType"]
                 initializer = inner(decl)[0] if inner(decl) else None
                 if decl_type in POINTER_TYPES or decl_type in self.record_fields.values():
-                    if initializer is None or is_null_pointer(initializer):
+                    if initializer is None:
+                        pointers[decl["id"]] = (None, None, False)
+                    elif is_null_pointer(initializer):
                         pointers[decl["id"]] = (None, 0, False)
                     else:
-                        expr = strip_implicit(initializer)
+                        expr = strip_implicit(unwrap_temporary(initializer, {"ExprWithCleanups"}))
                         if kind(expr) == "UnaryOperator" and expr.get("opcode") == "*" and len(inner(expr)) == 1:
-                            slot_type, binding = self.pointer_addresses.get(declaration_id(inner(expr)[0]), (None, None))
+                            address_id = declaration_id(inner(expr)[0])
+                            if address_id in self.local_slot_addresses:
+                                slot_type, slot = self.local_slot_addresses[address_id]
+                                binding = pointers.get(slot)
+                            else:
+                                slot_type, binding = self.pointer_addresses.get(address_id, (None, None))
                             require(slot_type == decl_type, "pointer slot has an incompatible type")
+                            require(binding is not None and binding[1] is not None,
+                                    "expected an initialized pointer slot")
                             pointers[decl["id"]] = binding
+                        elif kind(expr) == "CallExpr":
+                            pointers[decl["id"]] = self.call_pointer_helper(expr, pointers, decl_type)
                         else:
-                            require(decl_type == "char *", "unsupported pointer initializer")
-                            pointers[decl["id"]] = self.call_string_helper(initializer)
+                            pointers[decl["id"]] = self.pointer_value(initializer, pointers)
+                elif decl_type.startswith("void (*)("):
+                    require(initializer is not None, "expected a fixed function pointer initializer")
+                    target = declaration_id(initializer)
+                    require(target in self.functions, "expected a known function pointer target")
+                    self.function_pointers[decl["id"]] = target
+                elif model := container_type(decl):
+                    element_type = "twoIntsStruct *" if model[1] == "_twoIntsStruct *" else model[1]
+                    require(kind(initializer or {}) == "CXXConstructExpr" and not inner(initializer)
+                            and (element_type in POINTER_TYPES or element_type in self.record_fields.values()),
+                            "expected an empty standard container of modeled pointers")
+                    self.containers[decl["id"]] = (*model, {})
+                elif match := re.fullmatch(r"(.+ \*)\[(\d+)\]", decl_type):
+                    ptr_type, count = match.groups()
+                    require(initializer is None and 1 <= int(count) <= 100
+                            and (ptr_type in POINTER_TYPES or ptr_type in self.record_fields.values()),
+                            "unsupported array of pointers")
+                    self.pointer_arrays[decl["id"]] = (ptr_type, int(count), {})
+                elif decl_type.endswith("*&"):
+                    require(initializer is not None, "expected a direct pointer reference initializer")
+                    slot = declaration_id(initializer)
+                    require(slot in pointers and initializer["type"]["qualType"] + "&" == decl_type,
+                            "expected a local pointer of the reference type")
+                    self.local_references[decl["id"]] = slot
+                elif decl_type.removeprefix("const ").removesuffix(" &").removesuffix(" *") in self.companion_classes:
+                    self.construct_companion(decl, initializer or {}, pointers)
                 elif decl_type in self.owner_records:
                     self.construct_owner(decl, initializer or {})
+                elif decl["type"].get("typeAliasDeclId") in self.pointer_record_fields:
+                    require(initializer is None or kind(initializer) == "CXXConstructExpr"
+                            and not inner(initializer), "expected a default-initialized pointer record")
+                    self.pointer_records[decl["id"]] = None
                 elif decl_type.endswith("**"):
+                    if (initializer is not None and kind(initializer) == "UnaryOperator"
+                            and initializer.get("opcode") == "&" and len(inner(initializer)) == 1):
+                        expr, = inner(initializer)
+                        slot = declaration_id(expr)
+                        slot_type = expr["type"]["qualType"]
+                        require(slot in pointers and decl_type == f"{slot_type}*",
+                                "expected the address of an in-scope pointer slot")
+                        self.local_slot_addresses[decl["id"]] = (slot_type, slot)
+                        continue
                     require(initializer is not None and kind(initializer) == "CStyleCastExpr"
                             and initializer.get("castKind") == "BitCast" and len(inner(initializer)) == 1
                             and inner(initializer)[0]["type"]["qualType"] == "void *",
@@ -579,6 +907,7 @@ class Lower:
             lhs, rhs = binary(node, "=")
             if kind(lhs) == "DeclRefExpr":
                 target = declaration_id(lhs)
+                target = self.global_aliases.get(target, target)
                 if target in self.integers:
                     require(lhs["type"]["qualType"] in ("int", "size_t"), "assignment to immutable integer")
                     call = inner(rhs)
@@ -588,9 +917,16 @@ class Lower:
                     else:
                         self.integers[target] = self.constant(rhs, indices)
                     return
+                if target in self.global_pointers:
+                    self.global_pointers[target] = self.pointer_value(rhs, pointers)
+                    return
                 require(target in pointers, "assignment to an untracked local")
                 if is_null_pointer(rhs):
                     pointers[target] = (None, 0, False)
+                elif kind(rhs) == "CallExpr":
+                    pointers[target] = self.call_pointer_helper(rhs, pointers, lhs["type"]["qualType"])
+                elif kind(rhs) == "ImplicitCastExpr" and rhs.get("castKind") == "LValueToRValue":
+                    pointers[target] = self.pointer_value(rhs, pointers)
                 else:
                     require(kind(rhs) == "CXXNewExpr" and not rhs.get("isPlacement"), "unsupported allocation")
                     ptr_type = rhs["type"]["qualType"]
@@ -607,6 +943,29 @@ class Lower:
                     extent = literal(inner(rhs)[0]) if array else 1
                     self.allocate(pointers, target, extent, array)
             else:
+                if kind(lhs) == "CXXOperatorCallExpr":
+                    require(len(inner(lhs)) == 3, "expected a container subscript assignment")
+                    _, receiver, _ = inner(lhs)
+                    family, _, _ = self.container(receiver)
+                    require(family == "map", "only map subscript assignment is supported")
+                    values, key = self.container_element(lhs)
+                    values[key] = self.pointer_value(rhs, pointers)
+                    return
+                if kind(lhs) == "MemberExpr" and lhs["type"]["qualType"].endswith(" *"):
+                    owner = self.pointer_record_owner(lhs)
+                    self.pointer_records[owner] = self.pointer_value(rhs, pointers)
+                    return
+                if kind(lhs) == "ArraySubscriptExpr" and lhs["type"]["qualType"].endswith(" *"):
+                    values, index = self.pointer_array_slot(lhs)
+                    values[index] = self.pointer_value(rhs, pointers)
+                    return
+                if (kind(lhs) == "UnaryOperator" and lhs.get("opcode") == "*" and len(inner(lhs)) == 1
+                        and lhs["type"]["qualType"].endswith(" *")):
+                    address = self.local_slot_addresses.get(declaration_id(inner(lhs)[0]))
+                    require(address and address[0] == lhs["type"]["qualType"] and address[1] in pointers,
+                            "expected a writable local pointer slot")
+                    pointers[address[1]] = self.pointer_value(rhs, pointers)
+                    return
                 value_node = strip_implicit(rhs)
                 if kind(value_node) == "ArraySubscriptExpr":
                     require(lhs["type"]["qualType"] == value_node["type"]["qualType"] == "char",
@@ -625,7 +984,16 @@ class Lower:
                     self.character_values.setdefault(name, {})[index] = value
         elif node_kind == "CXXDeleteExpr":
             require(len(children) == 1, "unsupported delete expression")
-            name, _, array = pointers.get(declaration_id(children[0]), (None, 0, False))
+            if is_null_pointer(children[0]):
+                return
+            delete_ref = strip_implicit(children[0])
+            if kind(delete_ref) == "DeclRefExpr" and declaration_id(delete_ref) in self.companion_objects:
+                require(not node.get("isArray"), "expected scalar companion object deletion")
+                self.destroy_companion(declaration_id(delete_ref), True)
+                return
+            name, _, array = self.pointer_value(children[0], pointers)
+            if name is None:
+                return
             require(name and name not in self.malloc_objects and array == node.get("isArray", False),
                     "delete form mismatches allocation")
             self.ir.append(f"free {name}")
@@ -638,7 +1006,8 @@ class Lower:
                 left, right = binary(cond, operator)
                 if is_null_pointer(right):
                     ptr = declaration_id(left)
-                    require(ptr in pointers, "null test requires a tracked pointer")
+                    require(ptr in pointers and pointers[ptr][1] is not None,
+                            "null test requires an initialized pointer")
                     equal = pointers[ptr][0] is None
                 else:
                     equal = self.constant(left) == self.constant(right)
@@ -699,20 +1068,39 @@ class Lower:
                         break
                     body.append(stmt)
             self.statement({"kind": "CompoundStmt", "inner": body}, pointers, counters, indices)
+        elif node_kind == "CXXMemberCallExpr":
+            if children and children[0].get("name") == "action":
+                self.dispatch_companion(node, pointers)
+            elif children and children[0].get("name") == "printData":
+                receiver, _ = self.container_member(node, "printData", 0)
+                owner = declaration_id(receiver)
+                require(owner in self.owners, "expected a tracked receiver")
+                record, _ = self.owners[owner]
+                methods = [fn for fn in inner(record) if kind(fn) == "CXXMethodDecl"
+                           and fn["id"] == children[0].get("referencedMemberDecl")]
+                require(len(methods) == 1, "expected a resolved printing method")
+                self.owner_method(methods[0], owner)
+            else:
+                self.append_container(node, pointers)
         elif node_kind == "CXXOperatorCallExpr":
             require(len(children) == 3, "expected a binary assignment operator")
             callee, lhs, rhs = children
             owner = declaration_id(lhs)
-            require(owner in self.owners and declaration_id(rhs) == owner,
-                    "only self-assignment of a tracked owner is supported")
+            other_owner = declaration_id(rhs)
+            require(owner in self.owners, "expected assignment to a tracked owner")
             record, _ = self.owners[owner]
+            self.check_owner_copy(record, other_owner)
             methods = [fn for fn in inner(record) if kind(fn) == "CXXMethodDecl"
                        and fn.get("name") == "operator=" and fn["id"] == declaration_id(callee)]
             require(len(methods) == 1, "expected the resolved assignment operator")
-            self.owner_method(methods[0], owner, self_assignment=True)
+            if methods[0].get("isImplicit"):
+                self.owners[owner] = self.owners[other_owner]
+            else:
+                self.owner_method(methods[0], owner, other_owner=other_owner, assignment=True)
         elif node_kind == "CallExpr":
             require(children, "unexpected empty call")
             callee = declaration_id(children[0])
+            callee = self.function_pointers.get(callee, callee)
             if callee in self.printers:
                 require(len(children) == 2, "unexpected printer arguments")
                 arg = children[1]
@@ -750,8 +1138,9 @@ class Lower:
             elif self.libc.get(callee) == "free":
                 require(len(children) == 2 and children[1].get("castKind") == "BitCast"
                         and len(inner(children[1])) == 1, "expected a direct free argument")
-                target = declaration_id(inner(children[1])[0])
-                name, _, _ = pointers.get(target, (None, 0, False))
+                name, _, _ = self.pointer_value(inner(children[1])[0], pointers)
+                if name is None:
+                    return
                 require(name in self.malloc_objects, "free requires a tracked malloc allocation")
                 self.ir.append(f"free {name}")
             else:
@@ -760,9 +1149,7 @@ class Lower:
             require(len(children) == 1, "expected a pointer return value")
             if is_null_pointer(children[0]):
                 raise PointerReturn((None, 0, False))
-            ptr = declaration_id(children[0])
-            require(ptr in pointers, "return value must be a tracked pointer")
-            raise PointerReturn(pointers[ptr])
+            raise PointerReturn(self.pointer_value(children[0], pointers))
         else:
             require(node_kind == "NullStmt", f"unsupported statement: {node_kind}")
 
@@ -876,8 +1263,43 @@ def prefix_ast_ids(node, prefix):
             for element in value:
                 if isinstance(element, dict):
                     prefix_ast_ids(element, prefix)
-        elif key in ("id", "previousDecl", "referencedMemberDecl", "declId", "targetLabelDeclId"):
+        elif key in ("id", "previousDecl", "referencedMemberDecl", "declId", "targetLabelDeclId",
+                     "typeAliasDeclId", "parentDeclContextId"):
             node[key] = f"{prefix}:{value}"
+
+
+def companion_classes(ast, source_nodes, source, namespace_name):
+    header = str(source.parent / f"{namespace_name}.h")
+    records = {n["id"]: n for group in inner(ast) if kind(group) == "NamespaceDecl"
+               and group.get("name") == namespace_name and group.get("loc", {}).get("file") == header
+               for n in inner(group) if kind(n) == "CXXRecordDecl" and n.get("completeDefinition")}
+    classes, methods = {}, {}
+    for record in records.values():
+        bases = record.get("bases", [])
+        if len(bases) > 1 or any(base.get("access") != "public" or base.get("isVirtual") for base in bases):
+            continue
+        base = bases[0]["type"]["qualType"] if bases else None
+        fields = tuple(n["type"]["qualType"] for n in inner(record) if kind(n) == "FieldDecl")
+        info = record.get("definitionData", {})
+        trivial = (info.get("dtor", {}).get("trivial", False)
+                   and not info.get("hasUserDeclaredConstructor")
+                   and not any(kind(n) == "CXXConstructorDecl" and not n.get("isImplicit")
+                               for n in inner(record)))
+        virtual_actions = frozenset(n["type"]["qualType"] for n in inner(record)
+                                    if kind(n) == "CXXMethodDecl" and n.get("name") == "action"
+                                    and n.get("virtual"))
+        classes[record["name"]] = (base, fields, trivial, virtual_actions)
+    for node in source_nodes:
+        record = records.get(node.get("parentDeclContextId"))
+        operation = kind(node)
+        if (record and record["name"] in classes
+                and operation in ("CXXConstructorDecl", "CXXDestructorDecl", "CXXMethodDecl")
+                and (operation != "CXXMethodDecl" or node.get("name") == "action")
+                and any(kind(n) == "CompoundStmt" for n in inner(node))):
+            signature = node["type"]["qualType"].removesuffix(" noexcept")
+            fields = [n for n in inner(record) if kind(n) == "FieldDecl"]
+            methods[(record["name"], operation, signature)] = (node, fields)
+    return classes, methods
 
 
 def translation_unit(clang, source, support, namespace_name, prefix):
@@ -938,10 +1360,52 @@ def translation_unit(clang, source, support, namespace_name, prefix):
     record_fields = trivial_record_fields(ast, source_nodes, source, support, contents)
     owner_records = {n["name"]: n for n in source_nodes
                      if kind(n) == "CXXRecordDecl" and n.get("completeDefinition")
+                     and n.get("name")
                      and not n.get("definitionData", {}).get("isPolymorphic")}
+    record_fields_by_tag = {}
+    c_union_fields = {}
+    supported_pointer_types = POINTER_TYPES | set(record_fields.values())
+    record_nodes = [*source_nodes]
+    if c_mode:
+        record_nodes.extend(node for node in inner(ast) if kind(node) == "RecordDecl"
+                            and not node.get("name") and not node.get("loc", {}).get("includedFrom")
+                            and node.get("loc", {}).get("file", str(source)) == str(source))
+    for node in record_nodes:
+        members = [member for member in inner(node) if kind(member) == "FieldDecl"]
+        data = node.get("definitionData", {})
+        if (kind(node) == "RecordDecl" and node.get("tagUsed") == "union"
+                and node.get("completeDefinition") and len(members) == 2
+                and members[0]["type"]["qualType"] == members[1]["type"]["qualType"]
+                and members[0]["type"]["qualType"] in supported_pointer_types
+                and not any(member.get("isBitfield") for member in members)):
+            c_union_fields[node["id"]] = (
+                frozenset(member["id"] for member in members), members[0]["type"]["qualType"],
+            )
+        if (kind(node) in ("RecordDecl", "CXXRecordDecl") and node.get("tagUsed") == "struct"
+                and node.get("completeDefinition") and node.get("name") and not node.get("bases")
+                and (kind(node) == "RecordDecl" or data.get("isTrivial"))
+                and len(members) == 1
+                and members[0]["type"]["qualType"] in supported_pointer_types):
+            record_fields_by_tag[f"struct {node['name']}"] = (
+                frozenset({members[0]["id"]}), members[0]["type"]["qualType"],
+            )
+    pointer_record_fields = {node["id"]: record_fields_by_tag[node["type"]["qualType"]]
+                             for node in source_nodes if kind(node) == "TypedefDecl"
+                             and node["type"]["qualType"] in record_fields_by_tag}
+    for node in source_nodes:
+        if kind(node) != "TypedefDecl" or not node["type"]["qualType"].startswith("union "):
+            continue
+        elaborated = inner(node)
+        if len(elaborated) == 1:
+            tag = elaborated[0].get("ownedTagDecl", {}).get("id")
+            if tag in c_union_fields:
+                pointer_record_fields[node["id"]] = c_union_fields[tag]
+    globals_by_id = {n["id"]: n for n in source_nodes if kind(n) == "VarDecl"
+                     and n["type"]["qualType"] in (POINTER_TYPES | set(record_fields.values()) | {"int"})}
+    classes, methods = companion_classes(ast, source_nodes, source, namespace_name)
     return functions, printer_names, integers, predicates, record_fields, fills, {
         ident: name for name, ident in libc.items()
-    }, owner_records, random_predicate
+    }, owner_records, globals_by_id, pointer_record_fields, classes, methods, random_predicate
 
 
 def lower(args):
@@ -949,25 +1413,33 @@ def lower(args):
     support = args.support.resolve()
     sources = [source, *(path.resolve() for path in args.companion)]
     c_mode = source.suffix == ".c"
-    paired = len(sources) == 2
+    paired = len(sources) > 1
     namespace_name = source.stem
     if args.companion:
-        require(paired and sources[1].parent == source.parent and sources[1].suffix == source.suffix,
-                "expected a matching pair of Juliet translation units")
-        if source.stem.endswith("_bad") and sources[1].stem == f"{source.stem[:-4]}_good1":
+        require(all(file.suffix == source.suffix for file in sources)
+                and len(set(sources)) == len(sources), "expected distinct Juliet translation units")
+        if (len(sources) == 2 and source.stem.endswith("_bad")
+                and sources[1].stem == f"{source.stem[:-4]}_good1"):
             namespace_name = source.stem[:-4]
             sources = [sources[1] if args.entry == "good" else source]
             paired = False
         else:
-            require(source.stem.endswith("a") and sources[1].stem == f"{source.stem[:-1]}b",
-                    "expected an a/b pair of Juliet translation units")
             namespace_name = source.stem[:-1]
+            normal_group = 2 <= len(sources) <= 5 and all(
+                file.stem == f"{namespace_name}{suffix}"
+                for file, suffix in zip(sources, "abcde")
+            )
+            class_group = [file.stem for file in sources[1:]] == [
+                f"{namespace_name}_{suffix}" for suffix in ("bad", "goodB2G", "goodG2B")
+            ]
+            require(normal_group or class_group, "expected a matching group of Juliet translation units")
     units = [translation_unit(args.clang, file, support, namespace_name, str(i) if paired else None)
              for i, file in enumerate(sources)]
     entry_name = f"{namespace_name}_{args.entry}" if c_mode else args.entry
     entry = [fn["id"] for fn in units[0][0].values() if fn.get("name") == entry_name]
     require(len(entry) == 1, "the requested entry point is missing or ambiguous")
-    functions, printer_names, integers, predicates, record_fields, fills, libc, owner_records = (
+    (functions, printer_names, integers, predicates, record_fields, fills, libc,
+     owner_records, globals_by_id, pointer_record_fields, companion_records, companion_methods) = (
         {key: value for mapping in mappings for key, value in mapping.items()}
         for mappings in zip(*(unit[:-1] for unit in units))
     )
@@ -982,12 +1454,33 @@ def lower(args):
             matches = external_definitions.get(fn["mangledName"], [])
             if len(matches) == 1 and matches[0]["type"]["qualType"] == fn["type"]["qualType"]:
                 functions[ident] = matches[0]
+    global_pointers = {
+        ident: (None, 0, False) for ident, node in globals_by_id.items()
+        if node.get("storageClass") != "extern" and node["type"]["qualType"] != "int"
+        and (not inner(node) or len(inner(node)) == 1 and is_null_pointer(inner(node)[0]))
+    }
+    global_aliases = {}
+    for ident, node in globals_by_id.items():
+        if node.get("storageClass") != "extern":
+            continue
+        matches = [key for key, definition in globals_by_id.items()
+                   if (key in integers or key in global_pointers)
+                   and definition.get("storageClass") not in ("extern", "static")
+                   and definition.get("mangledName") == node.get("mangledName")
+                   and definition["type"]["qualType"] == node["type"]["qualType"]]
+        if len(matches) == 1:
+            global_aliases[ident] = matches[0]
     pending = [()]
     paths = []
     while pending:
         choices = pending.pop()
         analysis = Lower(functions, printer_names, dict(integers), predicates, record_fields, fills, libc)
         analysis.owner_records = owner_records
+        analysis.global_pointers = dict(global_pointers)
+        analysis.global_aliases = global_aliases
+        analysis.pointer_record_fields = pointer_record_fields
+        analysis.companion_classes = companion_records
+        analysis.companion_methods = companion_methods
         analysis.random_predicates = {unit[-1] for unit in units if unit[-1] is not None}
         analysis.branch_choices = iter(choices)
         try:

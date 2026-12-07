@@ -276,6 +276,63 @@ theorem checkPaths_sound (accepted : checkPaths paths = .pass) (member : path �
       exact check_sound (of_decide_eq_true ((List.all_eq_true.mp passed) path member))
     · contradiction
 
+/-- A known dead allocation is released after zero or more successful steps. -/
+inductive ReachesDoubleFree : State → Program → Prop where
+  | here : s.env ptr = some obj → s.live obj = false →
+      ReachesDoubleFree s (.free ptr :: rest)
+  | later : Step s instr (some next) → ReachesDoubleFree next rest →
+      ReachesDoubleFree s (instr :: rest)
+
+def isDeadRelease (s : State) : Instr → Bool
+  | .free ptr =>
+    match s.env ptr with
+    | some obj => !s.live obj
+    | none => false
+  | _ => false
+
+def checkDoubleFreeFrom (s : State) : Program → Verdict
+  | [] => .pass
+  | instr :: rest =>
+    match checkStep s instr with
+    | .ok next => checkDoubleFreeFrom next rest
+    | .error _ => if isDeadRelease s instr then .fail else .unknown
+
+def checkDoubleFree (program : Program) : Verdict := checkDoubleFreeFrom initial program
+
+theorem checkStep_of_success (step : Step s instr (some next)) :
+    checkStep s instr = .ok next := by
+  cases step <;> simp_all [checkStep]
+
+theorem checkDoubleFreeFrom_rejects (fault : ReachesDoubleFree s program) :
+    checkDoubleFreeFrom s program = .fail := by
+  induction fault with
+  | here bound dead => simp [checkDoubleFreeFrom, checkStep, isDeadRelease, bound, dead]
+  | later step _ ih => simpa [checkDoubleFreeFrom, checkStep_of_success step] using ih
+
+theorem checkDoubleFree_sound (accepted : checkDoubleFree program = .pass) :
+    ¬ ReachesDoubleFree initial program := by
+  intro fault
+  have rejected := checkDoubleFreeFrom_rejects fault
+  change checkDoubleFree program = .fail at rejected
+  rw [accepted] at rejected
+  cases rejected
+
+def checkDoubleFreePaths (paths : List Program) : Verdict :=
+  if paths.any (fun path => decide (checkDoubleFree path = .fail)) then .fail
+  else if !paths.isEmpty && paths.all (fun path => decide (checkDoubleFree path = .pass)) then .pass
+  else .unknown
+
+theorem checkDoubleFreePaths_sound (accepted : checkDoubleFreePaths paths = .pass)
+    (member : path ∈ paths) : ¬ ReachesDoubleFree initial path := by
+  unfold checkDoubleFreePaths at accepted
+  split at accepted
+  · contradiction
+  · split at accepted
+    · rename_i allPassed
+      have passed := (Bool.and_eq_true_iff.mp allPassed).2
+      exact checkDoubleFree_sound (of_decide_eq_true ((List.all_eq_true.mp passed) path member))
+    · contradiction
+
 inductive CallEffect where
   | preservesLiveness
   | mayFree

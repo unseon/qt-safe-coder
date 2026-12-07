@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report supported and conclusive entries in the official Juliet CWE-416 manifest."""
+"""Report supported and conclusive entries in the official Juliet manifest."""
 
 import argparse
 from collections import Counter
@@ -14,32 +14,45 @@ from xml.etree import ElementTree
 
 
 REPO = Path(__file__).resolve().parents[1]
-TEST_DIR = "CWE416_Use_After_Free"
+TEST_DIRS = {"415": "CWE415_Double_Free", "416": "CWE416_Use_After_Free"}
 
 
-def read_cases(suite):
+def read_cases(suite, cwe="416"):
     manifest = ElementTree.parse(suite / "manifest.xml")
     return sorted(tuple(file.attrib["path"] for file in case.findall("file"))
                   for case in manifest.findall("testcase")
-                  if any(file.get("path", "").startswith(TEST_DIR)
+                  if any(file.get("path", "").startswith(TEST_DIRS[cwe])
                          for file in case.findall("file")))
 
 
 def evaluate(args, scratch, case, entry):
-    source_name = case[0]
+    files = tuple(file for file in case if not file.endswith(".h"))
+    if not files:
+        return (";".join(case), "multi-file", entry, "UNSUPPORTED", "no translation unit in the case")
+    source_name = next((file for file in files if re.fullmatch(r".+_8[134]a\.cpp", file)), files[0])
+    class_group = re.fullmatch(r"(.+_8[134])a\.cpp", source_name)
     form = "multi-file" if len(case) > 1 else (
         "single-C++" if source_name.endswith(".cpp") else "single-C")
-    directory = args.suite / "testcases" / TEST_DIR
-    source = directory / source_name
+    source = args.sources.get(source_name)
     companions = []
     if form == "multi-file":
-        match = re.fullmatch(r"(.+_6[234])a\.(c|cpp)", source_name)
-        expected_companion = f"{match[1]}b.{match[2]}" if match else None
-        if source_name.endswith("_bad.cpp"):
-            expected_companion = f"{source_name.removesuffix('_bad.cpp')}_good1.cpp"
-        if len(case) != 2 or case[1] != expected_companion:
-            return (";".join(case), form, entry, "UNSUPPORTED", "requires a supported pair of translation units")
-        companions = ["--companion", str(directory / case[1])]
+        match = re.fullmatch(r"(.+_(?:22|5[1-4]|6[1-8]|7[2-4]))a\.(c|cpp)", source_name)
+        expected = tuple(f"{match[1]}{suffix}.{match[2]}" for suffix in "bcde"[:len(case) - 1]) if match else ()
+        if class_group:
+            expected = tuple(f"{class_group[1]}_{suffix}.cpp"
+                             for suffix in ("bad", "goodB2G", "goodG2B"))
+        elif source_name.endswith("_bad.cpp"):
+            expected = (f"{source_name.removesuffix('_bad.cpp')}_good1.cpp",)
+        if (set(files) != {source_name, *expected}
+                or (class_group and f"{class_group[1]}.h" not in case)
+                or (not class_group and files != case)):
+            return (";".join(case), form, entry, "UNSUPPORTED", "requires supported companion translation units")
+        if any(name not in args.sources for name in expected):
+            return (";".join(case), form, entry, "UNSUPPORTED", "companion is absent from the archive")
+        for name in expected:
+            companions += ["--companion", str(args.sources[name])]
+    if source is None:
+        return (";".join(case), form, entry, "UNSUPPORTED", "source is absent from the archive")
     try:
         translated = subprocess.run(
             [sys.executable, str(REPO / "tools/juliet_to_ir.py"), str(source),
@@ -55,7 +68,8 @@ def evaluate(args, scratch, case, entry):
         ir = scratch / f"{source_name}.{entry}.ir"
         ir.write_text(translated.stdout)
         result = subprocess.run(
-            [str(REPO / ".lake/build/bin/qt-safe-coder"), "--paths", str(ir)],
+            [str(REPO / ".lake/build/bin/qt-safe-coder"),
+             "--double-free" if args.cwe == "415" else "--paths", str(ir)],
             capture_output=True, text=True, timeout=15,
         )
         verdict = result.stdout.strip()
@@ -72,9 +86,18 @@ def main():
     parser.add_argument("output", type=Path, help="TSV output path")
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--jobs", type=int, default=3)
+    parser.add_argument("--cwe", choices=TEST_DIRS, default="416")
     args = parser.parse_args()
     args.suite = args.suite.resolve()
-    cases = read_cases(args.suite)
+    cases = read_cases(args.suite, args.cwe)
+    args.sources = {}
+    for path in (args.suite / "testcases" / TEST_DIRS[args.cwe]).rglob("*"):
+        if path.name.startswith(TEST_DIRS[args.cwe]) and path.suffix in (".c", ".cpp"):
+            if path.name in args.sources:
+                parser.error(f"duplicate source filename: {path.name}")
+            args.sources[path.name] = path
+    if not args.sources:
+        parser.error(f"no sources found under testcases/{TEST_DIRS[args.cwe]}")
     expected = {"good": "PASS", "bad": "FAIL"}
     tasks = [(case, entry) for case in cases for entry in expected]
     results = Counter()

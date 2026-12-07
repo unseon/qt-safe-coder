@@ -32,9 +32,9 @@ def parseLine (line : String) : Option Instr :=
 def parseProgram (contents : String) : Program :=
   (contents.splitOn "\n").filterMap parseLine
 
-def checkPathFile (contents : String) : Verdict :=
+def checkPathFile (contents : String) (checkAll : List Program → Verdict := checkPaths) : Verdict :=
   let paths := ((contents.replace "\r\n" "\n").splitOn "\n---\n").map parseProgram
-  if paths.any List.isEmpty then .unknown else checkPaths paths
+  if paths.any List.isEmpty then .unknown else checkAll paths
 
 def parseEffectLine (line : String) : Option EffectInstr :=
   match lineWords line with
@@ -120,11 +120,12 @@ def main (args : List String) : IO UInt32 := do
   | [path] => report (check (parseProgram (← IO.FS.readFile path)))
   | ["--explain", path] => explainFile path (← IO.FS.readFile path)
   | ["--paths", path] => report (checkPathFile (← IO.FS.readFile path))
+  | ["--double-free", path] => report (checkPathFile (← IO.FS.readFile path) checkDoubleFreePaths)
   | ["--effects", path] => report (checkEffectFile (← IO.FS.readFile path) [])
   | ["--effects", path, summaryPath] =>
     match parseSummaries (← IO.FS.readFile summaryPath) with
     | some summaries => report (checkEffectFile (← IO.FS.readFile path) summaries)
     | none => report .unknown
   | _ =>
-    IO.eprintln "Usage: qt-safe-coder [--explain | --paths | --effects] <program.ir> [summaries]"
+    IO.eprintln "Usage: qt-safe-coder [--explain | --paths | --double-free | --effects] <program.ir> [summaries]"
     return 64

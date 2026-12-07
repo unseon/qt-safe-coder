@@ -129,3 +129,13 @@ example : checkEffects [] [.base (.alloc "p"), .base (.alias "q" "p"),
 
 example : checkEffects [] [.base (.alloc "p"), .mayFree "p",
     .base (.alloc "p"), .base (.read "p")] = .pass := rfl
+
+example : checkDoubleFree [.alloc "p", .alias "q" "p", .free "p", .free "q"] = .fail := rfl
+example : checkDoubleFree [.alloc "p", .free "p", .alloc "p", .free "p"] = .pass := rfl
+example : checkDoubleFree [.free "unbound"] = .unknown := rfl
+example : checkDoubleFree [.alloc "p", .free "p", .read "p"] = .unknown := rfl
+example : check [.alloc "p", .free "p", .free "p"] = .unknown := rfl
+example : checkDoubleFreePaths [[.free "missing"], [.alloc "p", .free "p", .free "p"]] = .fail := rfl
+
+#print axioms QtSafeCoder.checkDoubleFree_sound
+#print axioms QtSafeCoder.checkDoubleFreePaths_sound

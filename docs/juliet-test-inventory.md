@@ -25,7 +25,7 @@ counts below are the sizes of the Juliet categories planned for evaluation.
 | Priority | Weakness and Juliet case count | Verification work |
 | --- | --- | --- |
 | 1 | CWE-416 Use-after-free (459) | **Completed.** All 459 Juliet `good`/`bad` pairs matched their expected verdicts. Retain these cases as the UAF regression baseline. |
-| 2 | CWE-415 Double free (962) | Reuse allocation identity, alias tracking, and liveness. Distinguish freeing an already released allocation from an unresolved free, which currently yields `UNKNOWN`. |
+| 2 | [CWE-415 Double free (962)](juliet-double-free.md) | **Benchmarked.** 928 of 962 case pairs matched their expected verdicts. The other 34 cases remain inconclusive or unsupported due to C++ undefined behavior outside the model. |
 | 3 | CWE-762 Mismatched memory management routines (3,564), CWE-761 Free of a pointer outside the start of a buffer (576), CWE-590 Free of memory not on the heap (2,680) | Track allocation origin, release API, and the pointer's offset from the allocation base. |
 | 4 | CWE-476 Null pointer dereference (348) | Represent known null pointers and carry null-check results to the access along each path. |
 | 5 | CWE-126 Buffer over-read (1,452), CWE-127 Buffer under-read (2,048), CWE-124 Buffer underwrite (2,048) | Model allocation extent, pointer offset, and access width in the IR. Prove and check the bounds rule. |
